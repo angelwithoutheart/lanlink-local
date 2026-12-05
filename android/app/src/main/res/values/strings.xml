@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LanLink</string>
+    <string name="tagline">Ссылка с компьютера — на телефон</string>
+    <string name="status_not_paired">Телефон не сопряжён</string>
+    <string name="computer_label">Компьютер в локальной сети</string>
+    <string name="scan">Найти компьютеры</string>
+    <string name="pairing_code">Код сопряжения</string>
+    <string name="pairing_code_hint">6 цифр с экрана ПК</string>
+    <string name="pair">Сопрячь</string>
+    <string name="forget">Забыть компьютер</string>
+    <string name="monitors">Мониторы компьютера</string>
+    <string name="pair_hint">Откройте окно сопряжения в меню LanLink в трее Windows и введите код.</string>
+    <string name="footer">Соединение работает только в доверенной домашней Wi-Fi сети. Трансляция экрана пока не реализована.</string>
+</resources>

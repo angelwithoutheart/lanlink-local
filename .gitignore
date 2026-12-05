@@ -1,0 +1,34 @@
+# Build outputs
+/pc/target/
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/app/.cxx/
+/android/local.properties
+
+# Extension packages and generated trees
+/extension/dist-chrome/
+/extension/dist-zen/
+/extension/lanlink-chrome.zip
+/extension/lanlink-zen.xpi
+
+# Android binaries and signing material
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+*.pfx
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and local runtime files
+*.log
+*.tmp

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="lanlink_blue">#2563EB</color>
+    <color name="lanlink_blue_dark">#1E3A8A</color>
+    <color name="lanlink_text">#0F172A</color>
+    <color name="lanlink_muted">#64748B</color>
+    <color name="lanlink_surface">#F8FAFC</color>
+    <color name="lanlink_card">#FFFFFF</color>
+</resources>

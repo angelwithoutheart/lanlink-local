@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LanLink" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@color/lanlink_surface</item>
+        <item name="android:colorAccent">@color/lanlink_blue</item>
+        <item name="android:statusBarColor">@color/lanlink_blue_dark</item>
+        <item name="android:navigationBarColor">@color/lanlink_surface</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

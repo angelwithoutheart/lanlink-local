@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LanLink — настройки</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <div>
+        <p class="eyebrow">LANLINK / BROWSER BRIDGE</p>
+        <h1>Настройки расширения</h1>
+        <p class="muted">Отправка текущей вкладки и позиции видео на телефон.</p>
+      </div>
+      <span id="engine-badge" class="pill">—</span>
+    </header>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Соединение</h2>
+        <span id="connection-dot" class="dot" data-tone="idle"></span>
+      </div>
+      <label class="field">
+        <span>Порт PC-сервера</span>
+        <input id="port" type="number" min="1" max="65535" step="1" inputmode="numeric" value="47821">
+      </label>
+      <div class="row">
+        <button id="save-port" class="button primary" type="button">Сохранить порт</button>
+        <button id="test-connection" class="button" type="button">Проверить связь</button>
+      </div>
+      <p id="connection-status" class="status" data-tone="idle">Проверка ещё не запускалась.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Доступ</h2>
+        <span id="token-dot" class="dot" data-tone="idle"></span>
+      </div>
+      <p class="kv"><span>Extension ID</span><code id="extension-id">—</code></p>
+      <p class="kv"><span>Токен</span><strong id="token-status">проверка…</strong></p>
+      <div class="row">
+        <button id="reregister" class="button danger" type="button">Перерегистрировать</button>
+      </div>
+      <p class="status" data-tone="idle">
+        Перерегистрация нужна после сброса конфигурации LanLink на ПК.
+      </p>
+    </section>
+
+    <footer class="footer">
+      <span id="version">LanLink</span>
+      <span>HTTP только 127.0.0.1 · без постоянного фонового процесса</span>
+    </footer>
+  </main>
+  <script src="common.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>
