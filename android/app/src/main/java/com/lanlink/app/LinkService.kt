@@ -123,6 +123,14 @@ class LinkService : Service(), LinkClient.Listener {
     }
 
     override fun onTask(task: RemoteTask): Boolean {
+        if (task.kind == "clipboard") {
+            val text = task.payload.optString("text")
+            if (text.isEmpty()) {
+                return false
+            }
+            applyClipboardFromPc(text)
+            return true
+        }
         if (task.kind == "stream_invite") {
             if (task.payload.optString("monitor_id").isEmpty()) {
                 return false
@@ -200,6 +208,40 @@ class LinkService : Service(), LinkClient.Listener {
     override fun onServerError(code: String, message: String) {
         StreamViewerActivity.deliverServerError(code, message)
         lastStatus = if (message.isBlank()) "Ошибка компьютера: $code" else message
+        notifyService(lastStatus)
+        broadcastStatus(lastStatus, connected)
+    }
+
+    override fun onClipboard(text: String) {
+        if (text.isEmpty()) {
+            return
+        }
+        applyClipboardFromPc(text)
+    }
+
+    override fun onFileOffer(offer: FileOffer) {
+        val host = client?.serverAddress() ?: prefs.host
+        val downloader = IncomingFileDownloader(applicationContext)
+        downloader.download(offer, host, client) { status ->
+            lastStatus = status
+            notifyService(status)
+            broadcastStatus(status, connected)
+        }
+    }
+
+    private fun applyClipboardFromPc(text: String) {
+        val copied = ClipboardBridge.write(applicationContext, text)
+        ClipboardBridge.showReceived(applicationContext, text, copied)
+        if (MainActivity.isVisible) {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(
+                    applicationContext,
+                    if (copied) R.string.clipboard_received_copied else R.string.clipboard_received,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        lastStatus = getString(R.string.clipboard_received_status)
         notifyService(lastStatus)
         broadcastStatus(lastStatus, connected)
     }

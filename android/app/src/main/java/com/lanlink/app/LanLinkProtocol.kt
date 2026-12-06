@@ -13,7 +13,7 @@ import javax.crypto.spec.SecretKeySpec
 class LinkException(val code: String, message: String) : IOException(message)
 
 object LanLinkProtocol {
-    private const val MAX_FRAME = 65536
+    private const val MAX_FRAME = 262144
     private const val FRAME_TYPE_JSON = 1
     private val encoder = Base64.getUrlEncoder().withoutPadding()
     private val decoder = Base64.getUrlDecoder()

@@ -2,8 +2,10 @@
 
 mod battery_companion;
 mod browser_ext;
+mod cli;
 mod config;
 mod discovery;
+mod file_transfer;
 mod handoff;
 mod http_api;
 mod hub;
@@ -28,6 +30,7 @@ fn main() {
     // Must run before any window/display call: monitors, future DXGI capture
     // and SendInput then use physical pixels at 125-200% Windows scaling.
     let dpi_result = win32::set_dpi_awareness();
+    let action = cli::parse_args();
 
     let dir = match config::app_dir() {
         Ok(dir) => dir,
@@ -43,9 +46,28 @@ fn main() {
         logging::error(&format!("DPI awareness setup failed: {error}"));
     }
 
+    // A file/clipboard launch while the tray app is already running must not
+    // hit the single-instance dialog. The loopback API enqueues the action in
+    // the existing process and this second process exits.
+    if !cli::is_empty(&action) {
+        match cli::forward(&action) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                logging::error(&format!("CLI forward failed: {error}"));
+                win32::fatal_message(&format!("LanLink:\n{error}"));
+                return;
+            }
+        }
+    }
+
     let _instance = match win32::SingleInstance::acquire("Local\\LanLink.SingleInstance.v1") {
         Ok(Some(instance)) => instance,
         Ok(None) => {
+            let forwarded = !cli::is_empty(&action) && matches!(cli::forward(&action), Ok(true));
+            if forwarded {
+                return;
+            }
             logging::error("another LanLink instance is already running");
             win32::fatal_message("LanLink уже запущен. Проверьте значок в системном трее.");
             return;
@@ -56,7 +78,7 @@ fn main() {
         }
     };
 
-    if let Err(error) = run(dir.clone()) {
+    if let Err(error) = run(dir.clone(), action) {
         logging::error(&format!("fatal startup error: {error}"));
         win32::fatal_message(&format!(
             "Не удалось запустить LanLink:\n{error}\n\nЛог: {}",
@@ -65,7 +87,7 @@ fn main() {
     }
 }
 
-fn run(dir: PathBuf) -> Result<(), String> {
+fn run(dir: PathBuf, action: cli::StartupAction) -> Result<(), String> {
     let config = config::load_or_create(&dir)
         .map_err(|error| format!("Не удалось прочитать конфигурацию: {error}"))?;
     let pc_name = config.pc_name.clone();
@@ -83,6 +105,7 @@ fn run(dir: PathBuf) -> Result<(), String> {
     discovery::spawn(Arc::clone(&hub)).map_err(|error| format!("UDP 47820: {error}"))?;
     http_api::spawn(Arc::clone(&hub)).map_err(|error| format!("HTTP 47821: {error}"))?;
     tray.rebuild();
+    cli::apply_local(&hub, action);
 
     logging::info("LanLink ready");
     while HiddenWindow::pump_one() {

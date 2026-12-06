@@ -16,7 +16,7 @@
     <string name="monitors">Мониторы компьютера</string>
     <string name="watch_screen">Смотреть экран компьютера</string>
     <string name="pair_hint">Откройте окно сопряжения в меню LanLink в трее Windows и введите код.</string>
-    <string name="footer">Соединение работает только в доверенной домашней Wi-Fi сети. Трансляция экрана появится на следующем этапе.</string>
+    <string name="footer">Соединение работает только в доверенной домашней Wi-Fi сети. Файлы и буфер обмена доступны с ПК.</string>
 
     <string name="background_mode">Работать в фоне</string>
     <string name="background_hint_off">Выключено: связь только пока открыто приложение. Так телефон не занимает память в фоне.</string>
@@ -30,6 +30,51 @@
     <string name="share_sent">Ссылка отправлена на ПК</string>
     <string name="share_failed">Не удалось отправить: %1$s</string>
     <string name="share_pc_rejected">ПК не подтвердил открытие</string>
+    <plurals name="share_sending_files">
+        <item quantity="one">Отправляю %1$d файл на ПК…</item>
+        <item quantity="few">Отправляю %1$d файла на ПК…</item>
+        <item quantity="many">Отправляю %1$d файлов на ПК…</item>
+        <item quantity="other">Отправляю %1$d файла на ПК…</item>
+    </plurals>
+    <plurals name="share_files_sent">
+        <item quantity="one">Отправлен %1$d файл на ПК</item>
+        <item quantity="few">Отправлено %1$d файла на ПК</item>
+        <item quantity="many">Отправлено %1$d файлов на ПК</item>
+        <item quantity="other">Отправлено %1$d файла на ПК</item>
+    </plurals>
+    <string name="share_files_failed">Не удалось отправить файлы: %1$s</string>
+    <string name="share_files_partial">Отправлено: %1$d, ошибок: %2$d. %3$s</string>
+
+    <string name="clipboard_main_button">Отправить буфер обмена на ПК</string>
+    <string name="clipboard_tile_label">На ПК</string>
+    <string name="clipboard_empty">В буфере обмена нет текста</string>
+    <string name="clipboard_too_large">Текст больше 64 КиБ</string>
+    <string name="clipboard_not_paired">Сначала сопрягите телефон с компьютером</string>
+    <string name="clipboard_no_wifi">Нет подключения к Wi-Fi</string>
+    <string name="clipboard_not_found">Компьютер не найден в локальной сети</string>
+    <string name="clipboard_pc_failed">Компьютер не подтвердил запись</string>
+    <string name="clipboard_sent">Скопировано на ПК</string>
+    <string name="clipboard_send_failed">Не удалось скопировать на ПК: %1$s</string>
+    <string name="clipboard_received_copied">Текст с ПК скопирован в буфер обмена</string>
+    <string name="clipboard_received">Текст с компьютера</string>
+    <string name="clipboard_received_status">Буфер обмена обновлён с компьютера</string>
+    <string name="clipboard_copy_action">Скопировать</string>
+    <string name="clipboard_copied">Скопировано</string>
+    <string name="clipboard_copy_failed">Не удалось записать буфер обмена</string>
+    <string name="clipboard_channel_name">Буфер обмена</string>
+    <string name="clipboard_channel_description">Текст, отправленный с компьютера</string>
+    <string name="transfer_channel_name">Передача файлов</string>
+    <string name="transfer_channel_description">Прогресс и результат передачи файлов между ПК и телефоном</string>
+    <string name="transfer_receiving">Получение файла с ПК</string>
+    <string name="transfer_received">Файл получен</string>
+    <string name="transfer_failed">Не удалось получить файл</string>
+
+    <string name="upload_channel_name">Отправка файлов</string>
+    <string name="upload_channel_description">Передача файлов с телефона на ПК</string>
+    <string name="upload_notification_title">Отправка файлов на ПК</string>
+    <string name="upload_progress_start">Подготовка передачи…</string>
+    <string name="upload_progress_file">%1$d из %2$d · %3$s</string>
+    <string name="upload_notification_done">Передача файлов</string>
 
     <string name="handoff_bad_url">Компьютер прислал некорректную ссылку</string>
     <string name="handoff_open_failed">Не удалось открыть ссылку на телефоне</string>

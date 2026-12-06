@@ -94,6 +94,98 @@ impl TrayApp {
                 self.rebuild();
                 true
             }
+            "send_file" => {
+                let hub = Arc::clone(&self.hub);
+                std::thread::Builder::new()
+                    .name("lanlink-pick-files".to_string())
+                    .spawn(move || match crate::win32::pick_files() {
+                        Ok(paths) if paths.is_empty() => {}
+                        Ok(paths) => {
+                            match hub.enqueue_outgoing_files(paths) {
+                                Ok(count) => {
+                                    crate::logging::info(&format!(
+                                        "{count} file(s) queued for the phone"
+                                    ));
+                                    if !hub.phone_online() {
+                                        crate::win32::notify_tray(
+                                            "LanLink — файлы в очереди",
+                                            "Телефон не в сети. Передача начнётся после подключения (120 с).",
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    crate::logging::error(&format!(
+                                        "file send failed: {error}"
+                                    ));
+                                    crate::win32::notify_tray(
+                                        "LanLink — файл не отправлен",
+                                        &error,
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            crate::logging::error(&format!("file picker failed: {error}"));
+                            crate::win32::notify_tray("LanLink — файл не выбран", &error);
+                        }
+                    })
+                    .ok();
+                self.rebuild();
+                true
+            }
+            "open_downloads" => {
+                match crate::file_transfer::downloads_dir() {
+                    Ok(dir) => {
+                        if let Err(error) = crate::win32::open_path(&dir) {
+                            crate::logging::error(&format!("open downloads failed: {error}"));
+                            crate::win32::notify_tray("LanLink — папка загрузок", &error);
+                        }
+                    }
+                    Err(error) => {
+                        crate::logging::error(&format!("downloads dir failed: {error}"));
+                        crate::win32::notify_tray("LanLink — папка загрузок", &error.to_string());
+                    }
+                }
+                true
+            }
+            "send_clipboard" => {
+                let hub = Arc::clone(&self.hub);
+                std::thread::Builder::new()
+                    .name("lanlink-clipboard-pc".to_string())
+                    .spawn(move || {
+                        let text = match crate::win32::get_clipboard_text() {
+                            Ok(Some(text)) if !text.is_empty() => text,
+                            Ok(_) => {
+                                crate::win32::notify_tray(
+                                    "LanLink — буфер обмена",
+                                    "В буфере обмена нет текста.",
+                                );
+                                return;
+                            }
+                            Err(error) => {
+                                crate::logging::error(&format!("clipboard read failed: {error}"));
+                                crate::win32::notify_tray("LanLink — буфер обмена", &error);
+                                return;
+                            }
+                        };
+                        match hub.send_clipboard_to_phone(text) {
+                            Ok(crate::model::Delivery::Delivered) => crate::win32::notify_tray(
+                                "LanLink — буфер обмена",
+                                "Текст отправлен на телефон.",
+                            ),
+                            Ok(crate::model::Delivery::Queued) => crate::win32::notify_tray(
+                                "LanLink — буфер обмена",
+                                "Телефон не в сети. Текст поставлен в очередь (120 с).",
+                            ),
+                            Err(error) => {
+                                crate::logging::error(&format!("clipboard send failed: {error}"));
+                                crate::win32::notify_tray("LanLink — буфер обмена", &error);
+                            }
+                        }
+                    })
+                    .ok();
+                true
+            }
             "stream_toggle" => {
                 let phase = self.hub.toggle_stream();
                 match phase {
@@ -193,6 +285,30 @@ fn build_menu(snapshot: &UiSnapshot, pc_name: &str) -> Menu {
             &MenuItem::with_id("forget_phone", "Забыть телефон", true, None),
         );
     }
+    append_item(&menu, &PredefinedMenuItem::separator());
+    let paired = snapshot.paired_name.is_some();
+    append_item(
+        &menu,
+        &MenuItem::with_id("send_file", "Отправить файл на телефон…", paired, None),
+    );
+    append_item(
+        &menu,
+        &MenuItem::with_id(
+            "open_downloads",
+            "Открыть папку загрузок LanLink",
+            true,
+            None,
+        ),
+    );
+    append_item(
+        &menu,
+        &MenuItem::with_id(
+            "send_clipboard",
+            "Отправить буфер обмена на телефон",
+            paired,
+            None,
+        ),
+    );
     append_item(&menu, &PredefinedMenuItem::separator());
 
     let monitor_menu = Submenu::new("Мониторы", true);
@@ -299,6 +415,7 @@ fn task_label(kind: &str) -> &'static str {
     match kind {
         "handoff" => "передача ссылки",
         "stream_invite" => "приглашение к трансляции",
+        "clipboard" => "буфер обмена",
         _ => "задача",
     }
 }

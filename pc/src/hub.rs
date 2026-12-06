@@ -1,6 +1,7 @@
 use crate::battery_companion;
 use crate::browser_ext;
 use crate::config::{self, Config, PairedPhone};
+use crate::file_transfer::{self, FileMeta};
 use crate::logging;
 use crate::model::{BatteryState, Delivery, MonitorInfo, PendingTask, UiSnapshot};
 use crate::protocol::{self, b64_decode, random_id, random_token};
@@ -8,9 +9,12 @@ use crate::stream::{Phase, StartError, StreamId, StreamRuntime};
 use crate::window;
 use crossbeam_channel::Sender;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -19,6 +23,8 @@ const MAX_PAIR_ATTEMPTS: u8 = 5;
 const BATTERY_EXPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LOW_BATTERY_PERCENT: u8 = 15;
 const LOW_BATTERY_REARM_PERCENT: u8 = 25;
+const FILE_QUEUE_TTL: Duration = Duration::from_secs(120);
+const FILE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct PhoneConn {
     pub conn_id: String,
@@ -72,7 +78,8 @@ impl Default for PairingState {
 struct Core {
     pairing: PairingState,
     phone: Option<PhoneConn>,
-    pending: Option<PendingTask>,
+    pending: VecDeque<PendingTask>,
+    inflight_task: Option<String>,
     monitors: Vec<MonitorInfo>,
     battery: Option<BatteryState>,
     battery_exported_at: Option<Instant>,
@@ -80,10 +87,22 @@ struct Core {
     low_battery_pending: bool,
 }
 
+struct OutgoingFile {
+    path: PathBuf,
+    meta: FileMeta,
+    expires_at: Instant,
+}
+
+struct FileQueue {
+    jobs: VecDeque<OutgoingFile>,
+    worker_active: bool,
+}
+
 pub struct Hub {
     config: Mutex<Config>,
     core: Mutex<Core>,
     stream: StreamRuntime,
+    file_queue: Mutex<FileQueue>,
     dir: PathBuf,
 }
 
@@ -146,7 +165,8 @@ impl Hub {
             core: Mutex::new(Core {
                 pairing: PairingState::default(),
                 phone: None,
-                pending: None,
+                pending: VecDeque::new(),
+                inflight_task: None,
                 monitors: Vec::new(),
                 battery: None,
                 battery_exported_at: None,
@@ -154,6 +174,10 @@ impl Hub {
                 low_battery_pending: false,
             }),
             stream: StreamRuntime::new(),
+            file_queue: Mutex::new(FileQueue {
+                jobs: VecDeque::new(),
+                worker_active: false,
+            }),
             dir,
         }
     }
@@ -336,24 +360,28 @@ impl Hub {
         if let Some(battery) = core.battery.as_mut() {
             battery.online = false;
         }
-        let conn_id = phone.conn_id.clone();
         core.phone = Some(phone);
-        let pending = core
-            .pending
-            .as_ref()
-            .filter(|task| !task.expired())
-            .map(|task| task.to_message());
-        if let Some(message) = pending {
-            let sent = core.phone.as_ref().is_some_and(|p| p.send(message));
-            if !sent {
-                if let Some(phone) = core.phone.take() {
-                    phone.close();
-                }
-                let _ = conn_id;
-            }
-        }
+        core.inflight_task = None;
+        send_pending_front(&mut core);
         drop(core);
         window::wake_ui();
+    }
+
+    /// True while an authenticated phone control connection is active.
+    pub fn phone_online(&self) -> bool {
+        self.core
+            .lock()
+            .map(|core| core.phone.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Sends a control message to the currently connected phone.
+    pub fn send_to_phone(&self, message: Value) -> bool {
+        self.core
+            .lock()
+            .ok()
+            .and_then(|core| core.phone.as_ref().map(|phone| phone.send(message)))
+            .unwrap_or(false)
     }
 
     pub fn detach_phone(&self, conn_id: &str) {
@@ -368,6 +396,7 @@ impl Hub {
                 let mut cached_level = None;
                 if matches {
                     core.phone.take();
+                    core.inflight_task = None;
                     if let Some(battery) = core.battery.as_mut() {
                         battery.online = false;
                         cached_level = Some(battery.level);
@@ -485,17 +514,11 @@ impl Hub {
             return Err(QueueError::NotPaired);
         }
         let mut core = self.core.lock().map_err(|_| QueueError::NotPaired)?;
-        core.pending = Some(task.clone());
-        let message = task.to_message();
-        let mut delivered = false;
-        if let Some(phone) = core.phone.as_ref() {
-            delivered = phone.send(message);
+        while core.pending.front().is_some_and(PendingTask::expired) {
+            core.pending.pop_front();
         }
-        if !delivered && core.phone.is_some() {
-            if let Some(phone) = core.phone.take() {
-                phone.close();
-            }
-        }
+        core.pending.push_back(task);
+        let delivered = send_pending_front(&mut core);
         drop(core);
         window::wake_ui();
         Ok(if delivered {
@@ -511,18 +534,413 @@ impl Hub {
             .lock()
             .map(|mut core| {
                 let matches = core
-                    .pending
-                    .as_ref()
-                    .is_some_and(|task| task.task_id == task_id);
-                if matches {
-                    core.pending.take();
+                    .inflight_task
+                    .as_deref()
+                    .is_some_and(|inflight| inflight == task_id);
+                if !matches {
+                    return false;
                 }
-                matches
+                core.inflight_task = None;
+                if core
+                    .pending
+                    .front()
+                    .is_some_and(|task| task.task_id == task_id)
+                {
+                    core.pending.pop_front();
+                } else {
+                    core.pending.retain(|task| task.task_id != task_id);
+                }
+                send_pending_front(&mut core);
+                true
             })
             .unwrap_or(false);
         if changed {
             window::wake_ui();
         }
+    }
+
+    /// Sends the current clipboard text to the connected phone, or queues a
+    /// 120-second `clipboard` task when the phone is offline.
+    pub fn send_clipboard_to_phone(self: &Arc<Self>, text: String) -> Result<Delivery, String> {
+        if text.is_empty() {
+            return Err("clipboard is empty".to_string());
+        }
+        if text.len() > protocol::MAX_CLIPBOARD_BYTES {
+            return Err(format!(
+                "clipboard is {} bytes; limit is {} bytes",
+                text.len(),
+                protocol::MAX_CLIPBOARD_BYTES
+            ));
+        }
+        if !self.is_paired() {
+            return Err("no phone is paired".to_string());
+        }
+        let request_id = random_id();
+        let message = json!({
+            "v": protocol::PROTO_VERSION,
+            "t": "clipboard_text",
+            "request_id": request_id,
+            "source": "pc",
+            "text": text
+        });
+        if self.send_to_phone(message) {
+            return Ok(Delivery::Delivered);
+        }
+        let task = PendingTask::new(
+            "clipboard",
+            json!({
+                "text": text,
+                "source": "pc"
+            }),
+        );
+        self.queue_task(task)
+            .map_err(|_| "could not queue clipboard task".to_string())
+    }
+
+    /// Adds files to the outgoing queue. The transfer worker starts immediately
+    /// when the phone is connected and otherwise waits for the next attach.
+    pub fn enqueue_outgoing_files(self: &Arc<Self>, paths: Vec<PathBuf>) -> Result<usize, String> {
+        if !self.is_paired() {
+            return Err("no phone is paired".to_string());
+        }
+        let mut jobs = VecDeque::new();
+        let now = Instant::now();
+        let mut last_error = None;
+        for path in paths {
+            match FileMeta::from_path(&path) {
+                Ok(meta) => jobs.push_back(OutgoingFile {
+                    path,
+                    meta,
+                    expires_at: now + FILE_QUEUE_TTL,
+                }),
+                Err(error) => {
+                    logging::error(&format!("file skipped ({}): {error}", path.display()));
+                    last_error = Some(error);
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return Err(last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no readable files selected".to_string()));
+        }
+        let count = jobs.len();
+        {
+            let mut queue = self
+                .file_queue
+                .lock()
+                .map_err(|_| "file queue is unavailable".to_string())?;
+            queue.jobs.extend(jobs);
+        }
+        self.start_outgoing_files();
+        Ok(count)
+    }
+
+    pub(crate) fn start_outgoing_files(self: &Arc<Self>) {
+        let online = self.phone_online();
+        let start = {
+            let Ok(mut queue) = self.file_queue.lock() else {
+                return;
+            };
+            if queue.worker_active || queue.jobs.is_empty() || !online {
+                false
+            } else {
+                queue.worker_active = true;
+                true
+            }
+        };
+        if !start {
+            return;
+        }
+        let hub = Arc::clone(self);
+        if let Err(error) = thread::Builder::new()
+            .name("lanlink-file-out".to_string())
+            .spawn(move || hub.run_file_queue())
+        {
+            if let Ok(mut queue) = self.file_queue.lock() {
+                queue.worker_active = false;
+            }
+            logging::error(&format!("file worker spawn failed: {error}"));
+        }
+    }
+
+    fn run_file_queue(self: Arc<Self>) {
+        loop {
+            if !self.phone_online() {
+                break;
+            }
+            let job = {
+                let Ok(mut queue) = self.file_queue.lock() else {
+                    break;
+                };
+                loop {
+                    match queue.jobs.front() {
+                        Some(job) if job.expires_at <= Instant::now() => {
+                            queue.jobs.pop_front();
+                        }
+                        Some(_) => break,
+                        None => break,
+                    }
+                }
+                queue.jobs.pop_front()
+            };
+            let Some(job) = job else {
+                break;
+            };
+            self.offer_download(job);
+        }
+
+        let online = self.phone_online();
+        let restart = {
+            let Ok(mut queue) = self.file_queue.lock() else {
+                return;
+            };
+            queue.worker_active = false;
+            !queue.jobs.is_empty() && online
+        };
+        if restart {
+            self.start_outgoing_files();
+        }
+    }
+
+    fn offer_download(&self, job: OutgoingFile) {
+        let deadline = job.expires_at.min(Instant::now() + FILE_ACCEPT_TIMEOUT);
+        let listener = loop {
+            if !self.phone_online() || Instant::now() >= deadline {
+                self.requeue_outgoing_file(job);
+                return;
+            }
+            match file_transfer::try_file_listener() {
+                Ok(Some(listener)) => break listener,
+                Ok(None) => thread::sleep(Duration::from_millis(150)),
+                Err(error) => {
+                    logging::error(&format!("file listener unavailable: {error}"));
+                    self.requeue_outgoing_file(job);
+                    return;
+                }
+            }
+        };
+
+        let token = file_transfer::new_transfer_token();
+        let transfer_id = random_id();
+        let offer = json!({
+            "v": protocol::PROTO_VERSION,
+            "t": "file_offer",
+            "direction": "to_phone",
+            "transfer_id": transfer_id,
+            "token": token,
+            "port": file_transfer::FILE_PORT,
+            "name": job.meta.name,
+            "size": job.meta.size,
+            "mime": job.meta.mime
+        });
+        if !self.send_to_phone(offer) {
+            self.requeue_outgoing_file(job);
+            return;
+        }
+        logging::info(&format!(
+            "offering file to phone: {} ({})",
+            job.meta.name,
+            file_transfer::format_size(job.meta.size)
+        ));
+
+        let stream = match file_transfer::accept_one(&listener, deadline, || !self.phone_online()) {
+            Ok(Some(stream)) => stream,
+            Ok(None) => {
+                logging::info(&format!("file offer expired: {}", job.meta.name));
+                self.send_file_result(&transfer_id, &job.meta, false);
+                return;
+            }
+            Err(error) => {
+                logging::error(&format!("file accept failed: {error}"));
+                self.send_file_result(&transfer_id, &job.meta, false);
+                return;
+            }
+        };
+        let mut stream = stream;
+        match file_transfer::read_handshake(&mut stream) {
+            Ok(actual) if file_transfer::verify_token(&token, &actual) => {}
+            Ok(_) => {
+                logging::error("file offer rejected a wrong token");
+                let _ = stream.write_all(&[file_transfer::bad_token_status()]);
+                self.send_file_result(&transfer_id, &job.meta, false);
+                return;
+            }
+            Err(error) => {
+                logging::error(&format!("file handshake failed: {error}"));
+                self.send_file_result(&transfer_id, &job.meta, false);
+                return;
+            }
+        }
+
+        let started = Instant::now();
+        match file_transfer::send_file(&mut stream, &job.path, job.meta.size) {
+            Ok(()) => {
+                let elapsed = started.elapsed();
+                logging::info(&format!(
+                    "file sent to phone: {} ({}) in {:.2}s",
+                    job.meta.name,
+                    file_transfer::format_size(job.meta.size),
+                    elapsed.as_secs_f64()
+                ));
+                crate::win32::notify_tray(
+                    "LanLink — файл отправлен",
+                    &format!(
+                        "{} · {}",
+                        job.meta.name,
+                        file_transfer::format_size(job.meta.size)
+                    ),
+                );
+                self.send_file_result(&transfer_id, &job.meta, true);
+            }
+            Err(error) => {
+                logging::error(&format!("file send failed: {error}"));
+                self.send_file_result(&transfer_id, &job.meta, false);
+            }
+        }
+    }
+
+    fn requeue_outgoing_file(&self, job: OutgoingFile) {
+        if job.expires_at <= Instant::now() {
+            return;
+        }
+        if let Ok(mut queue) = self.file_queue.lock() {
+            queue.jobs.push_front(job);
+        }
+    }
+
+    fn send_file_result(&self, transfer_id: &str, meta: &FileMeta, ok: bool) {
+        let _ = self.send_to_phone(json!({
+            "v": protocol::PROTO_VERSION,
+            "t": "file_result",
+            "transfer_id": transfer_id,
+            "name": meta.name,
+            "size": meta.size,
+            "ok": ok
+        }));
+    }
+
+    /// Binds TCP 47824 synchronously so the phone receives `file_ready` only
+    /// after the port is ready. The actual upload runs on a worker thread.
+    pub fn start_upload_from_phone(
+        self: &Arc<Self>,
+        meta: FileMeta,
+        request_id: Option<String>,
+        tx: &Sender<Value>,
+    ) -> Result<(), String> {
+        let listener = match file_transfer::try_file_listener() {
+            Ok(Some(listener)) => listener,
+            Ok(None) => {
+                let _ = tx.try_send(protocol::error_message(
+                    "file_busy",
+                    "Another file transfer is active",
+                    request_id.as_deref(),
+                    true,
+                ));
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = tx.try_send(protocol::error_message(
+                    "internal_error",
+                    &error,
+                    request_id.as_deref(),
+                    false,
+                ));
+                return Ok(());
+            }
+        };
+        let token = file_transfer::new_transfer_token();
+        let transfer_id = random_id();
+        let ready = json!({
+            "v": protocol::PROTO_VERSION,
+            "t": "file_ready",
+            "request_id": request_id,
+            "transfer_id": transfer_id,
+            "token": token,
+            "port": file_transfer::FILE_PORT
+        });
+        if tx.try_send(ready).is_err() {
+            return Err("phone control channel is closed".to_string());
+        }
+
+        let hub = Arc::clone(self);
+        let meta_for_thread = meta.clone();
+        let _ = thread::Builder::new()
+            .name("lanlink-file-in".to_string())
+            .spawn(move || {
+                let deadline = Instant::now() + FILE_ACCEPT_TIMEOUT;
+                let stream = match file_transfer::accept_one(&listener, deadline, || false) {
+                    Ok(Some(stream)) => stream,
+                    Ok(None) => {
+                        logging::info("incoming file offer expired");
+                        hub.send_file_result(&transfer_id, &meta_for_thread, false);
+                        return;
+                    }
+                    Err(error) => {
+                        logging::error(&format!("incoming file accept failed: {error}"));
+                        hub.send_file_result(&transfer_id, &meta_for_thread, false);
+                        return;
+                    }
+                };
+                let mut stream = stream;
+                match file_transfer::read_handshake(&mut stream) {
+                    Ok(actual) if file_transfer::verify_token(&token, &actual) => {}
+                    Ok(_) => {
+                        logging::error("incoming file rejected a wrong token");
+                        let _ = stream.write_all(&[file_transfer::bad_token_status()]);
+                        hub.send_file_result(&transfer_id, &meta_for_thread, false);
+                        return;
+                    }
+                    Err(error) => {
+                        logging::error(&format!("incoming file handshake failed: {error}"));
+                        hub.send_file_result(&transfer_id, &meta_for_thread, false);
+                        return;
+                    }
+                }
+
+                let dir = match file_transfer::downloads_dir() {
+                    Ok(dir) => dir,
+                    Err(error) => {
+                        logging::error(&format!("downloads directory failed: {error}"));
+                        hub.send_file_result(&transfer_id, &meta_for_thread, false);
+                        return;
+                    }
+                };
+                let path = match file_transfer::unique_destination(&dir, &meta_for_thread.name) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        logging::error(&format!("destination failed: {error}"));
+                        hub.send_file_result(&transfer_id, &meta_for_thread, false);
+                        return;
+                    }
+                };
+                let started = Instant::now();
+                match file_transfer::receive_file(&mut stream, &path, meta_for_thread.size) {
+                    Ok(()) => {
+                        let elapsed = started.elapsed();
+                        logging::info(&format!(
+                            "file received from phone: {} ({}) in {:.2}s",
+                            path.display(),
+                            file_transfer::format_size(meta_for_thread.size),
+                            elapsed.as_secs_f64()
+                        ));
+                        crate::win32::notify_tray(
+                            "LanLink — файл получен",
+                            &format!(
+                                "{} · {}",
+                                meta_for_thread.name,
+                                file_transfer::format_size(meta_for_thread.size)
+                            ),
+                        );
+                        hub.send_file_result(&transfer_id, &meta_for_thread, true);
+                    }
+                    Err(error) => {
+                        logging::error(&format!("file receive failed: {error}"));
+                        hub.send_file_result(&transfer_id, &meta_for_thread, false);
+                    }
+                }
+            });
+        Ok(())
     }
 
     pub fn forget_phone(&self) {
@@ -531,7 +949,8 @@ impl Hub {
                 if let Some(phone) = core.phone.take() {
                     phone.close();
                 }
-                core.pending = None;
+                core.pending.clear();
+                core.inflight_task = None;
                 core.battery = None;
                 core.battery_exported_at = None;
                 core.low_battery_armed = true;
@@ -541,6 +960,9 @@ impl Hub {
             }
         }
         self.stream.phone_disconnected();
+        if let Ok(mut queue) = self.file_queue.lock() {
+            queue.jobs.clear();
+        }
         let _ = self.config.lock().map(|mut config| {
             config.paired = None;
             let _ = config::save(&self.dir, &config);
@@ -796,7 +1218,7 @@ impl Hub {
             .map(|phone| phone.device_name.clone());
         let pending_kind = core.as_ref().and_then(|core| {
             core.pending
-                .as_ref()
+                .front()
                 .filter(|task| !task.expired())
                 .map(|task| task.kind.clone())
         });
@@ -821,6 +1243,33 @@ impl Hub {
             stream,
             stream_id,
         }
+    }
+}
+
+fn send_pending_front(core: &mut Core) -> bool {
+    if core.inflight_task.is_some() {
+        return false;
+    }
+    loop {
+        let Some(task) = core.pending.front() else {
+            return false;
+        };
+        if task.expired() {
+            core.pending.pop_front();
+            continue;
+        }
+        let task_id = task.task_id.clone();
+        let message = task.to_message();
+        if let Some(phone) = core.phone.as_ref() {
+            if phone.send(message) {
+                core.inflight_task = Some(task_id);
+                return true;
+            }
+            if let Some(phone) = core.phone.take() {
+                phone.close();
+            }
+        }
+        return false;
     }
 }
 

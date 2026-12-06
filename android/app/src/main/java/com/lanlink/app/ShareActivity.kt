@@ -2,19 +2,61 @@ package com.lanlink.app
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.widget.Toast
 
 /**
- * Невидимая ShareActivity: принимает текст, достаёт первый http/https URL
- * и отправляет handoff_to_pc разовым TCP-коннектом.
+ * Transparent share target:
+ * - ACTION_SEND with files: uploads to the PC (active link or one-shot).
+ * - ACTION_SEND with a URL: handoff_to_pc.
+ * - ACTION_PROCESS_TEXT: sends the selected text as clipboard.
  */
 class ShareActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val appContext = applicationContext
+        when (intent?.action) {
+            Intent.ACTION_PROCESS_TEXT -> {
+                val text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+                if (text.isNullOrEmpty()) {
+                    toast(appContext, getString(R.string.clipboard_empty))
+                    finish()
+                    return
+                }
+                ClipboardSender.send(this, text) { ok, detail ->
+                    val message = if (ok) {
+                        getString(R.string.clipboard_sent)
+                    } else {
+                        getString(R.string.clipboard_send_failed, detail ?: "неизвестная ошибка")
+                    }
+                    Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+                }
+                finish()
+                return
+            }
+        }
+
+        val files = collectUris(intent)
+        if (files.isNotEmpty()) {
+            try {
+                val staged = FileUploadService.start(appContext, files.take(20))
+                toast(
+                    appContext,
+                    resources.getQuantityString(R.plurals.share_sending_files, staged, staged)
+                )
+            } catch (error: Exception) {
+                Log.w("LanLink", "share file send failed", error)
+                toast(appContext, getString(R.string.share_files_failed, describe(error)))
+            }
+            finish()
+            return
+        }
+
         val text = intent?.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
             ?: intent?.clipData?.getItemAt(0)?.coerceToText(this)?.toString()
         val url = UrlExtractor.firstHttpUrl(text)
@@ -24,12 +66,12 @@ class ShareActivity : Activity() {
             return
         }
 
-        val appContext = applicationContext
+        val appContextForHandoff = applicationContext
         Thread({
             val detail = try {
-                val prefs = Prefs(appContext)
+                val prefs = Prefs(appContextForHandoff)
                 val client = LinkClient(
-                    appContext,
+                    appContextForHandoff,
                     prefs,
                     prefs.ensureDeviceId(),
                     deviceName(),
@@ -38,24 +80,47 @@ class ShareActivity : Activity() {
                 if (client.sendHandoffOnce(url)) {
                     null
                 } else {
-                    appContext.getString(R.string.share_pc_rejected)
+                    appContextForHandoff.getString(R.string.share_pc_rejected)
                 }
             } catch (error: Exception) {
                 describe(error)
             }
             val message = if (detail == null) {
-                appContext.getString(R.string.share_sent)
+                appContextForHandoff.getString(R.string.share_sent)
             } else {
-                appContext.getString(R.string.share_failed, detail)
+                appContextForHandoff.getString(R.string.share_failed, detail)
             }
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
-            }
+            mainToast(appContextForHandoff, message)
         }, "lanlink-share").start()
 
         Toast.makeText(this, R.string.share_sending, Toast.LENGTH_SHORT).show()
-        // ShareActivity невидимая: не держим её на экране, пока идёт discovery.
         finish()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun collectUris(intent: Intent?): List<Uri> {
+        if (intent == null) {
+            return emptyList()
+        }
+        val result = mutableListOf<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let(result::add)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let(result::addAll)
+            }
+        }
+        val clip = intent.clipData
+        if (clip != null) {
+            for (index in 0 until clip.itemCount) {
+                clip.getItemAt(index).uri?.let(result::add)
+            }
+        }
+        return result
+            .filter { it.scheme == "content" || it.scheme == "file" }
+            .distinct()
+            .take(20)
     }
 
     private fun describe(error: Exception): String {
@@ -76,19 +141,23 @@ class ShareActivity : Activity() {
 
     private fun deviceName(): String = Build.MODEL?.trim()?.ifBlank { "Android" } ?: "Android"
 
+    private fun toast(context: android.content.Context, message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun mainToast(context: android.content.Context, message: String) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private object IgnoreListener : LinkClient.Listener {
         override fun onStatus(text: String) = Unit
-
         override fun onConnected(pcName: String) = Unit
-
         override fun onDisconnected() = Unit
-
         override fun onMonitors(monitors: List<MonitorInfo>, selectedId: String?) = Unit
-
         override fun onBattery(battery: PhoneBattery) = Unit
-
         override fun onTask(task: RemoteTask): Boolean = false
-
         override fun onFatal(message: String) = Unit
     }
 }

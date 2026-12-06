@@ -5,13 +5,16 @@ use crate::model::{Delivery, PendingTask};
 use crate::protocol;
 use serde_json::{json, Value};
 use std::io::{self, Read};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 pub const HTTP_ADDR: &str = "127.0.0.1:47821";
 const MAX_BODY: usize = 16 * 1024;
+const MAX_CLI_BODY: usize = 512 * 1024;
 const EXTENSION_HEADER: &str = "x-lanlink-extension-id";
+const CLI_HEADER: &str = "x-lanlink-cli";
 
 pub fn spawn(hub: Arc<Hub>) -> io::Result<()> {
     let server = Server::http(HTTP_ADDR)
@@ -28,7 +31,7 @@ pub fn spawn(hub: Arc<Hub>) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
-fn handle(request: Request, hub: &Hub) {
+fn handle(request: Request, hub: &Arc<Hub>) {
     if !request
         .remote_addr()
         .is_some_and(|address| address.ip().is_loopback())
@@ -81,7 +84,16 @@ fn handle(request: Request, hub: &Hub) {
         (Method::Post, "/v1/handoff/to-phone") => {
             handle_handoff(request, hub, cors_origin.as_deref());
         }
-        (_, "/v1/extension/register") | (_, "/v1/handoff/to-phone") => {
+        (Method::Post, "/v1/files/send") => {
+            handle_cli_send_files(request, hub);
+        }
+        (Method::Post, "/v1/clipboard/to-phone") => {
+            handle_cli_clipboard(request, hub);
+        }
+        (_, "/v1/extension/register")
+        | (_, "/v1/handoff/to-phone")
+        | (_, "/v1/files/send")
+        | (_, "/v1/clipboard/to-phone") => {
             respond_error(
                 request,
                 405,
@@ -311,21 +323,171 @@ fn handle_handoff(mut request: Request, hub: &Hub, cors_origin: Option<&str>) {
     }
 }
 
+fn handle_cli_send_files(mut request: Request, hub: &Arc<Hub>) {
+    if !cli_request_allowed(&request) {
+        respond_error(
+            request,
+            403,
+            "forbidden",
+            "CLI requests must use the X-LanLink-CLI header and no Origin",
+            None,
+        );
+        return;
+    }
+    let body = match read_body_limit(&mut request, MAX_CLI_BODY) {
+        Ok(body) => body,
+        Err(()) => {
+            respond_error(
+                request,
+                413,
+                "payload_too_large",
+                "Request body exceeds 512 KiB",
+                None,
+            );
+            return;
+        }
+    };
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            respond_error(
+                request,
+                400,
+                "bad_request",
+                &format!("Invalid JSON: {error}"),
+                None,
+            );
+            return;
+        }
+    };
+    let Some(items) = value.get("paths").and_then(Value::as_array) else {
+        respond_error(request, 400, "bad_request", "paths[] is required", None);
+        return;
+    };
+    if items.is_empty() || items.len() > 64 {
+        respond_error(
+            request,
+            400,
+            "bad_request",
+            "paths[] must contain 1..64 entries",
+            None,
+        );
+        return;
+    }
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            respond_error(request, 400, "bad_request", "path must be a string", None);
+            return;
+        };
+        if raw.is_empty() || raw.len() > 4096 {
+            respond_error(request, 400, "bad_request", "path length is invalid", None);
+            return;
+        }
+        let path = PathBuf::from(raw);
+        if !path.is_absolute() {
+            respond_error(request, 400, "bad_request", "paths must be absolute", None);
+            return;
+        }
+        paths.push(path);
+    }
+    match hub.enqueue_outgoing_files(paths) {
+        Ok(count) => {
+            let online = hub.phone_online();
+            respond_json(
+                request,
+                200,
+                json!({
+                    "ok": true,
+                    "status": if online { "sent" } else { "queued" },
+                    "count": count
+                }),
+                None,
+            );
+        }
+        Err(error) => {
+            respond_error(request, 409, "not_ready", &error, None);
+        }
+    }
+}
+
+fn handle_cli_clipboard(mut request: Request, hub: &Arc<Hub>) {
+    if !cli_request_allowed(&request) {
+        respond_error(
+            request,
+            403,
+            "forbidden",
+            "CLI requests must use the X-LanLink-CLI header and no Origin",
+            None,
+        );
+        return;
+    }
+    let body = match read_body_limit(&mut request, MAX_CLI_BODY) {
+        Ok(body) => body,
+        Err(()) => {
+            respond_error(
+                request,
+                413,
+                "payload_too_large",
+                "Request body exceeds 512 KiB",
+                None,
+            );
+            return;
+        }
+    };
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            respond_error(
+                request,
+                400,
+                "bad_request",
+                &format!("Invalid JSON: {error}"),
+                None,
+            );
+            return;
+        }
+    };
+    let Some(text) = value.get("text").and_then(Value::as_str) else {
+        respond_error(request, 400, "bad_request", "text is required", None);
+        return;
+    };
+    match hub.send_clipboard_to_phone(text.to_string()) {
+        Ok(delivery) => {
+            let status = match delivery {
+                Delivery::Delivered => "delivered",
+                Delivery::Queued => "queued",
+            };
+            respond_json(request, 200, json!({"ok": true, "status": status}), None);
+        }
+        Err(error) => respond_error(request, 400, "bad_request", &error, None),
+    }
+}
+
+fn cli_request_allowed(request: &Request) -> bool {
+    header_value(request, CLI_HEADER).is_some_and(|value| value == "1")
+        && header_value(request, "origin").is_none()
+}
+
 fn read_body(request: &mut Request) -> Result<Vec<u8>, ()> {
+    read_body_limit(request, MAX_BODY)
+}
+
+fn read_body_limit(request: &mut Request, limit: usize) -> Result<Vec<u8>, ()> {
     if let Some(length) =
         header_value(request, "content-length").and_then(|value| value.parse::<usize>().ok())
     {
-        if length > MAX_BODY {
+        if length > limit {
             return Err(());
         }
     }
     let mut body = Vec::new();
     request
         .as_reader()
-        .take(MAX_BODY as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut body)
         .map_err(|_| ())?;
-    if body.len() > MAX_BODY {
+    if body.len() > limit {
         return Err(());
     }
     Ok(body)

@@ -54,6 +54,7 @@ class MainActivity : Activity() {
     private lateinit var monitorsTitle: TextView
     private lateinit var monitorsText: TextView
     private lateinit var watchButton: Button
+    private lateinit var clipboardButton: Button
     private lateinit var backgroundSwitch: Switch
     private lateinit var backgroundHint: TextView
     private lateinit var spinnerAdapter: ArrayAdapter<String>
@@ -115,6 +116,7 @@ class MainActivity : Activity() {
         monitorsTitle = findViewById(R.id.monitorsTitle)
         monitorsText = findViewById(R.id.monitorsText)
         watchButton = findViewById(R.id.watchButton)
+        clipboardButton = findViewById(R.id.clipboardButton)
         backgroundSwitch = findViewById(R.id.backgroundSwitch)
         backgroundHint = findViewById(R.id.backgroundHint)
 
@@ -122,6 +124,7 @@ class MainActivity : Activity() {
         configureBackgroundSwitch()
         configurePairingControls()
         watchButton.setOnClickListener { chooseMonitorAndWatch() }
+        clipboardButton.setOnClickListener { sendClipboardToPc() }
 
         if (prefs.isPaired) {
             showPairedState()
@@ -288,6 +291,37 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun sendClipboardToPc() {
+        val text = ClipboardBridge.read(this)
+        if (text.isNullOrEmpty()) {
+            Toast.makeText(this, R.string.clipboard_empty, Toast.LENGTH_SHORT).show()
+            return
+        }
+        ClipboardSender.send(this, text) { ok, detail ->
+            val message = if (ok) {
+                getString(R.string.clipboard_sent)
+            } else {
+                getString(R.string.clipboard_send_failed, detail ?: "неизвестная ошибка")
+            }
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun applyClipboardFromPc(text: String) {
+        if (text.isEmpty()) {
+            return
+        }
+        runOnUiThreadSafely {
+            val copied = ClipboardBridge.write(this, text)
+            Toast.makeText(
+                this,
+                if (copied) R.string.clipboard_received_copied else R.string.clipboard_received,
+                Toast.LENGTH_LONG
+            ).show()
+            statusView.text = getString(R.string.clipboard_received_status)
+        }
+    }
+
     private fun startForegroundLink() {
         if (!prefs.isPaired || prefs.backgroundEnabled || foregroundClient != null) {
             return
@@ -361,6 +395,14 @@ class MainActivity : Activity() {
                         StreamLauncher.launchInvite(this@MainActivity, task)
                         return true
                     }
+                    if (task.kind == "clipboard") {
+                        val text = task.payload.optString("text")
+                        if (text.isEmpty()) {
+                            return false
+                        }
+                        applyClipboardFromPc(text)
+                        return true
+                    }
                     if (task.kind != "handoff") {
                         return false
                     }
@@ -384,6 +426,27 @@ class MainActivity : Activity() {
                         statusView.text = message
                         statusView.setTextColor(getColor(R.color.lanlink_text))
                         showStaleBattery()
+                    }
+                }
+
+                override fun onClipboard(text: String) {
+                    if (generation != linkGeneration) {
+                        return
+                    }
+                    applyClipboardFromPc(text)
+                }
+
+                override fun onFileOffer(offer: FileOffer) {
+                    if (generation != linkGeneration) {
+                        return
+                    }
+                    val host = foregroundClient?.serverAddress() ?: prefs.host
+                    val downloader = IncomingFileDownloader(applicationContext)
+                    downloader.download(offer, host, foregroundClient) { status ->
+                        runOnUiThreadSafely {
+                            statusView.text = status
+                            statusView.setTextColor(getColor(R.color.lanlink_text))
+                        }
                     }
                 }
 
@@ -539,6 +602,7 @@ class MainActivity : Activity() {
         monitorsText.visibility = View.VISIBLE
         monitorsText.text = "Список мониторов появится после подключения."
         watchButton.visibility = View.VISIBLE
+        clipboardButton.visibility = View.VISIBLE
         pairHint.text = "Чтобы пересопрячь, откройте окно сопряжения на ПК и введите новый код."
         backgroundSwitch.isEnabled = true
         updateBackgroundHint()
@@ -553,6 +617,7 @@ class MainActivity : Activity() {
         monitorsTitle.visibility = View.GONE
         monitorsText.visibility = View.GONE
         watchButton.visibility = View.GONE
+        clipboardButton.visibility = View.GONE
         pairHint.text = getString(R.string.pair_hint)
         backgroundSwitch.isEnabled = false
         updateBackgroundHint()

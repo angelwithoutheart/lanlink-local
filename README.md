@@ -10,8 +10,8 @@ LanLink отправляет текущую вкладку с телефона �
 
 | Путь | Что это |
 |---|---|
-| `pc/` | Windows-агент на Rust: трей, discovery, pairing, TCP control, loopback HTTP API, handoff |
-| `android/` | Android-клиент на Kotlin: discovery, pairing, Share Intent, управление ПК |
+| `pc/` | Windows-агент на Rust: трей, discovery, pairing, TCP control, loopback HTTP API, handoff, файлы и буфер обмена |
+| `android/` | Android-клиент на Kotlin: discovery, pairing, Share Intent, файлы, clipboard, управление ПК |
 | `extension/` | MV3-расширение для Chrome и Zen/Firefox: handoff вкладки и позиции видео |
 | `docs/` | протокол, сборка, браузеры, зависимости и бюджет памяти |
 | `tools/` | smoke-тест HTTP/CORS и замер idle-памяти |
@@ -50,6 +50,27 @@ cd android
 Нужны Android SDK и JDK 17. Gradle wrapper уже в репозитории; путь к SDK задаётся
 в `android/local.properties` (`sdk.dir=...`).
 
+## Файлы и буфер обмена
+
+- **ПК → телефон:** меню трея → «Отправить файлы на телефон…», либо
+  `lanlink.exe --send "C:\path\file.pdf" "D:\photo.jpg"`. Принятые на Android файлы
+  сохраняются в `Download/LanLink` через MediaStore; в уведомлении есть прогресс и
+  кнопка открытия. Очередь живёт 120 секунд, размер одного файла — до 4 ГиБ.
+- **Телефон → ПК:** «Поделиться» файлом в любом приложении → LanLink (один или
+  несколько файлов, до 20 за раз и до 4 ГиБ каждый). ПК складывает их в
+  `%USERPROFILE%\Downloads\LanLink`.
+- **ПК → телефон (CLI):** `lanlink.exe --clipboard` отправляет текущий текст
+  Windows-буфера; при офлайн-телефоне задача ждёт в очереди.
+- **Телефон → ПК:** кнопка «Отправить буфер обмена на ПК» в приложении, плитка
+  «На ПК» в шторке быстрых настроек или «LanLink» в меню выделенного текста.
+- Из трея также доступны «Открыть папку принятых файлов» и «Отправить буфер обмена на телефон».
+- Ярлык в `%APPDATA%\Microsoft\Windows\SendTo` (цель — `lanlink.exe`, аргументы —
+  `--send`) позволяет отправлять файлы правой кнопкой → «Отправить».
+- Приём файлов на Android реализован для Android 10+ (MediaStore Downloads);
+  на более старых версиях показывается понятная ошибка.
+
+Подробности протокола: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
 ## Проверки
 
 ```powershell
@@ -78,9 +99,19 @@ Smoke-тест проверяет Chrome/Zen CORS, preflight, общий ток�
 ## Статус
 
 Работают discovery, pairing, handoff URL/позиции видео, управление мониторами,
-статус батареи телефона в приложении и трее (плюс карточка для BatteryHub) и
-браузерное расширение. Захват экрана, H.264-кодирование и видео-стриминг пока
-развиваются в `pc/src/stream/`.
+статус батареи телефона в приложении и трее (плюс карточка для BatteryHub),
+браузерное расширение, передача файлов в обе стороны и текстовый буфер обмена.
+
+Трансляция экрана ПК → телефон реализована: DXGI Desktop Duplication, Media
+Foundation H.264, UDP 47823 с восстановлением по PLI (~90 мс), MediaCodec →
+SurfaceView на Android, `WIFI_MODE_FULL_LOW_LATENCY` и управление мышью в
+явно включённом режиме. Код находится в `pc/src/stream/` и
+`android/.../StreamViewerActivity.kt`.
+
+Файлы и clipboard не идут через видео- или extension-каналы: control-сообщения
+идут по TCP 47822, а содержимое файла — по отдельному TCP 47824 с одноразовым
+токеном. Это позволяет не раздувать кадры control-протокола и не менять
+существующий handoff.
 
 ## Лицензия
 

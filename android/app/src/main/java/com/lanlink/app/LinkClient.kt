@@ -17,13 +17,19 @@ import java.io.DataOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 data class RemoteTask(val taskId: String, val kind: String, val payload: JSONObject)
+
+data class FileUploadResult(val uploaded: Int, val failed: Int, val lastError: String?)
 
 data class MonitorInfo(
     val id: String,
@@ -53,6 +59,8 @@ class LinkClient(
         fun onStreamStart(start: StreamStart) {}
         fun onStreamStop(stop: StreamStop) {}
         fun onServerError(code: String, message: String) {}
+        fun onClipboard(text: String) {}
+        fun onFileOffer(offer: FileOffer) {}
     }
 
     private class Session(
@@ -60,6 +68,7 @@ class LinkClient(
         val output: DataOutputStream,
         val pcName: String,
         val pcAddress: String,
+        val network: Network,
         val battery: PhoneBattery?
     )
 
@@ -86,6 +95,9 @@ class LinkClient(
 
     @Volatile
     private var selectedMonitorId: String? = null
+
+    private val pendingFileReady = ConcurrentHashMap<String, CompletableFuture<JSONObject>>()
+    private val uploadLock = Any()
 
     /** All commands are written off the UI thread; a single executor keeps
      *  message order stable (input events, stream commands). */
@@ -281,7 +293,7 @@ class LinkClient(
             )
         }
         val pcAddress = raw.inetAddress?.hostAddress ?: endpoint.first
-        val session = Session(input, output, pcName, pcAddress, battery)
+        val session = Session(input, output, pcName, pcAddress, network, battery)
         sessionRef = session
         return session
     }
@@ -373,6 +385,388 @@ class LinkClient(
         }
     }
 
+    /**
+     * Sends clipboard text over the active connection. Fire-and-forget: the PC
+     * writes the Windows clipboard and replies with `clipboard_result`.
+     */
+    fun sendClipboard(text: String): Boolean {
+        if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size > FileTransferProtocol.MAX_CLIPBOARD_BYTES) {
+            return false
+        }
+        return sendCommand {
+            put("t", "clipboard_text")
+            put("request_id", LanLinkProtocol.randomB64(8))
+            put("source", "android")
+            put("text", text)
+        }
+    }
+
+    fun sendFileResult(transferId: String, ok: Boolean): Boolean {
+        if (transferId.isEmpty()) {
+            return false
+        }
+        return sendCommand {
+            put("t", "file_result")
+            put("transfer_id", transferId)
+            put("ok", ok)
+        }
+    }
+
+    /**
+     * One-shot clipboard send for the tile / process-text path when no
+     * background connection is active.
+     */
+    fun sendClipboardOnce(text: String, timeoutMs: Long = 12_000L): Boolean {
+        if (!prefs.isPaired) {
+            throw LinkException("not_paired", "Сначала сопрягите телефон с компьютером")
+        }
+        if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size > FileTransferProtocol.MAX_CLIPBOARD_BYTES) {
+            throw LinkException("clipboard_too_large", "Текст больше 64 КиБ")
+        }
+        val network = wifi.active()
+            ?: throw LinkException("no_wifi", "Нет подключения к Wi-Fi")
+        val endpoint = resolveEndpoint(network)
+            ?: throw LinkException("not_found", "Компьютер не найден в локальной сети")
+        val session = try {
+            openSession(network, endpoint, requestMonitors = false)
+        } catch (error: Exception) {
+            closeSocket()
+            throw error
+        }
+        val requestId = LanLinkProtocol.randomB64(8)
+        try {
+            send(
+                session,
+                JSONObject()
+                    .put("v", 1)
+                    .put("t", "clipboard_text")
+                    .put("request_id", requestId)
+                    .put("source", "android")
+                    .put("text", text)
+            )
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+            socket?.soTimeout = 5_000
+            while (System.nanoTime() < deadline) {
+                val message = LanLinkProtocol.readFrame(session.input)
+                when (message.optString("t")) {
+                    "clipboard_result" -> {
+                        val id = message.optString("request_id")
+                        if (id.isEmpty() || id == requestId) {
+                            return message.optBoolean("ok", false)
+                        }
+                    }
+                    "ping" -> send(
+                        session,
+                        JSONObject()
+                            .put("v", 1)
+                            .put("t", "pong")
+                            .put("id", message.optString("id"))
+                    )
+                    "task" -> send(
+                        session,
+                        JSONObject()
+                            .put("v", 1)
+                            .put("t", "task_ack")
+                            .put("task_id", message.optString("task_id"))
+                            .put("accepted", false)
+                    )
+                    "error" -> LanLinkProtocol.errorFrom(message)?.let { throw it }
+                }
+            }
+            throw LinkException("timeout", "Компьютер не ответил")
+        } finally {
+            try {
+                session.input.close()
+            } catch (_: IOException) {
+            }
+            try {
+                session.output.close()
+            } catch (_: IOException) {
+            }
+            closeSocket()
+        }
+    }
+
+    /**
+     * Uploads staged files over the already authenticated connection.
+     * Must not be called from the reader thread. The control `file_ready`
+     * messages are delivered by [readLoop] into [pendingFileReady].
+     */
+    fun uploadFiles(
+        files: List<StagedUpload>,
+        onProgress: (Int, String) -> Unit = { _, _ -> }
+    ): FileUploadResult {
+        val session = sessionRef
+            ?: throw LinkException("not_connected", "Нет активного соединения с компьютером")
+        synchronized(uploadLock) {
+            var uploaded = 0
+            var failed = 0
+            var lastError: String? = null
+            files.forEachIndexed { index, file ->
+                if (file.size > FileTransferProtocol.MAX_FILE_BYTES) {
+                    failed++
+                    lastError = "Файл больше 4 ГиБ"
+                    return@forEachIndexed
+                }
+                onProgress(index, file.name)
+                try {
+                    uploadOneWithSession(session, file)
+                    uploaded++
+                } catch (error: Exception) {
+                    failed++
+                    lastError = describeUploadError(error)
+                    Log.w(TAG, "file upload failed: ${file.name}", error)
+                }
+            }
+            return FileUploadResult(uploaded, failed, lastError)
+        }
+    }
+
+    /**
+     * One-shot multi-file upload for when no foreground/background link is
+     * active. Opens its own control session so it also works with the
+     * background service switched off.
+     */
+    fun uploadFilesOnce(
+        files: List<StagedUpload>,
+        onProgress: (Int, String) -> Unit = { _, _ -> }
+    ): FileUploadResult {
+        if (!prefs.isPaired) {
+            throw LinkException("not_paired", "Сначала сопрягите телефон с компьютером")
+        }
+        if (files.isEmpty()) {
+            return FileUploadResult(0, 0, null)
+        }
+        if (files.size > 20) {
+            throw LinkException("too_many_files", "Можно отправить не более 20 файлов за раз")
+        }
+        val network = wifi.active()
+            ?: throw LinkException("no_wifi", "Нет подключения к Wi-Fi")
+        val endpoint = resolveEndpoint(network)
+            ?: throw LinkException("not_found", "Компьютер не найден в локальной сети")
+        val session = try {
+            openSession(network, endpoint, requestMonitors = false)
+        } catch (error: Exception) {
+            closeSocket()
+            throw error
+        }
+        var uploaded = 0
+        var failed = 0
+        var lastError: String? = null
+        try {
+            files.forEachIndexed { index, file ->
+                if (file.size > FileTransferProtocol.MAX_FILE_BYTES) {
+                    failed++
+                    lastError = "Файл больше 4 ГиБ"
+                    return@forEachIndexed
+                }
+                onProgress(index, file.name)
+                try {
+                    uploadOneOnce(session, network, file)
+                    uploaded++
+                } catch (error: Exception) {
+                    failed++
+                    lastError = describeUploadError(error)
+                    Log.w(TAG, "file upload failed: ${file.name}", error)
+                }
+            }
+        } finally {
+            try {
+                session.input.close()
+            } catch (_: IOException) {
+            }
+            try {
+                session.output.close()
+            } catch (_: IOException) {
+            }
+            closeSocket()
+        }
+        return FileUploadResult(uploaded, failed, lastError)
+    }
+
+    private fun uploadOneWithSession(
+        session: Session,
+        file: StagedUpload
+    ) {
+        val deadline = System.nanoTime() + 120_000_000_000L
+        while (true) {
+            val requestId = LanLinkProtocol.randomB64(8)
+            val offer = fileOffer(requestId, file)
+            val future = CompletableFuture<JSONObject>()
+            pendingFileReady[requestId] = future
+            try {
+                send(session, offer)
+                val ready = future.get(12, TimeUnit.SECONDS)
+                transferFileSocket(session, file, ready)
+                return
+            } catch (error: ExecutionException) {
+                val cause = error.cause
+                if (cause is LinkException && cause.code == "file_busy" &&
+                    System.nanoTime() < deadline
+                ) {
+                    try {
+                        Thread.sleep(350)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw LinkException("interrupted", "Отправка прервана")
+                    }
+                    continue
+                }
+                throw (cause ?: error)
+            } catch (error: TimeoutException) {
+                throw LinkException("timeout", "Компьютер не подготовил файловый канал")
+            } finally {
+                pendingFileReady.remove(requestId)
+            }
+        }
+    }
+
+    private fun uploadOneOnce(
+        session: Session,
+        network: Network,
+        file: StagedUpload
+    ) {
+        val deadline = System.nanoTime() + 120_000_000_000L
+        while (true) {
+            val requestId = LanLinkProtocol.randomB64(8)
+            send(session, fileOffer(requestId, file))
+            socket?.soTimeout = 8_000
+            var ready: JSONObject? = null
+            var busy = false
+            while (System.nanoTime() < deadline) {
+                val message = LanLinkProtocol.readFrame(session.input)
+                when (message.optString("t")) {
+                    "file_ready" -> {
+                        val id = message.optString("request_id")
+                        if (id.isEmpty() || id == requestId) {
+                            ready = message
+                            break
+                        }
+                    }
+                    "error" -> {
+                        val code = message.optString("code")
+                        val text = message.optString("message")
+                        val id = message.optString("request_id")
+                        if (id.isEmpty() || id == requestId) {
+                            if (code == "file_busy") {
+                                busy = true
+                                break
+                            }
+                            throw LinkException(code.ifEmpty { "file_error" }, text)
+                        }
+                    }
+                    "ping" -> send(
+                        session,
+                        JSONObject()
+                            .put("v", 1)
+                            .put("t", "pong")
+                            .put("id", message.optString("id"))
+                    )
+                    "task" -> send(
+                        session,
+                        JSONObject()
+                            .put("v", 1)
+                            .put("t", "task_ack")
+                            .put("task_id", message.optString("task_id"))
+                            .put("accepted", false)
+                    )
+                }
+            }
+            if (ready != null) {
+                transferFileSocket(session, file, ready, network)
+                return
+            }
+            if (!busy) {
+                throw LinkException("timeout", "Компьютер не подготовил файловый канал")
+            }
+            try {
+                Thread.sleep(350)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw LinkException("interrupted", "Отправка прервана")
+            }
+        }
+    }
+
+    private fun fileOffer(requestId: String, file: StagedUpload): JSONObject {
+        return JSONObject()
+            .put("v", 1)
+            .put("t", "file_offer")
+            .put("direction", "to_pc")
+            .put("request_id", requestId)
+            .put("name", file.name)
+            .put("size", file.size)
+            .put("mime", file.mime)
+    }
+
+    private fun transferFileSocket(
+        session: Session,
+        file: StagedUpload,
+        ready: JSONObject,
+        network: Network = session.network
+    ) {
+        val port = ready.optInt("port", -1)
+        val token = ready.optString("token")
+        if (port !in 1..65535 || token.isEmpty()) {
+            throw LinkException("bad_file_ready", "Компьютер передал некорректные параметры файла")
+        }
+        val socket = Socket()
+        try {
+            if (!wifi.bind(socket, network)) {
+                throw LinkException("no_wifi", "Не удалось использовать Wi-Fi")
+            }
+            socket.connect(InetSocketAddress(session.pcAddress, port), 10_000)
+            socket.tcpNoDelay = true
+            socket.soTimeout = 30_000
+            try {
+                socket.sendBufferSize = 1024 * 1024
+            } catch (_: Exception) {
+            }
+            val output = BufferedOutputStream(socket.getOutputStream(), 256 * 1024)
+            FileTransferProtocol.writeHandshake(output, token)
+            val input = try {
+                file.openStream()
+            } catch (error: Exception) {
+                throw LinkException("file_unreadable", "Не удалось открыть файл")
+            }
+            var sent = 0L
+            try {
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) {
+                        break
+                    }
+                    output.write(buffer, 0, read)
+                    sent += read
+                }
+                output.flush()
+            } finally {
+                try {
+                    input.close()
+                } catch (_: IOException) {
+                }
+            }
+            val status = FileTransferProtocol.readStatus(socket.getInputStream())
+            if (status != FileTransferProtocol.STATUS_OK) {
+                throw LinkException("file_rejected", FileTransferProtocol.statusError(status))
+            }
+            if (sent != file.size) {
+                throw LinkException("file_changed", "Файл изменился во время отправки")
+            }
+            Log.i(TAG, "file sent to PC: ${file.name} ($sent bytes)")
+        } finally {
+            try {
+                socket.close()
+            } catch (_: IOException) {
+            }
+        }
+    }
+
+    private fun describeUploadError(error: Throwable): String {
+        return (error as? LinkException)?.message ?: error.message ?: "неизвестная ошибка"
+    }
+
     private fun readLoop(session: Session) {
         val batteryMonitor = BatteryMonitor(session)
         batteryMonitor.start()
@@ -401,6 +795,31 @@ class LinkClient(
                                 .put("t", "task_ack")
                                 .put("task_id", task.taskId)
                                 .put("accepted", accepted)
+                        )
+                    }
+                    "file_ready" -> {
+                        val requestId = message.optString("request_id")
+                        pendingFileReady.remove(requestId)?.complete(message)
+                    }
+                    "clipboard_text" -> {
+                        val text = message.optString("text")
+                        if (text.isNotEmpty()) {
+                            listener.onClipboard(text)
+                        }
+                    }
+                    "file_offer" -> {
+                        val offer = FileOffer.from(message)
+                        if (offer == null) {
+                            Log.w(TAG, "ignoring malformed file_offer")
+                        } else {
+                            listener.onFileOffer(offer)
+                        }
+                    }
+                    "file_result" -> {
+                        Log.i(
+                            TAG,
+                            "PC file result ${message.optString("transfer_id")}: " +
+                                message.optBoolean("ok", false)
                         )
                     }
                     "monitors_list" -> {
@@ -450,11 +869,19 @@ class LinkClient(
                     "error" -> {
                         val code = message.optString("code")
                         val text = message.optString("message")
-                        Log.w(TAG, "server error $code: $text")
-                        if (code == "unauthorized" || code == "not_paired") {
-                            throw LinkException(code, text)
+                        val request = message.optString("request_id")
+                        val pending = pendingFileReady.remove(request)
+                        if (pending != null) {
+                            pending.completeExceptionally(
+                                LinkException(code.ifEmpty { "file_error" }, text)
+                            )
+                        } else {
+                            Log.w(TAG, "server error $code: $text")
+                            if (code == "unauthorized" || code == "not_paired") {
+                                throw LinkException(code, text)
+                            }
+                            listener.onServerError(code, text)
                         }
-                        listener.onServerError(code, text)
                     }
                     "pong" -> Unit
                     else -> Unit
@@ -493,6 +920,8 @@ class LinkClient(
     }
 
     fun serverAddress(): String? = sessionRef?.pcAddress
+
+    fun isConnected(): Boolean = sessionRef != null
 
     fun monitorsSnapshot(): List<MonitorInfo> = monitorsCache
 

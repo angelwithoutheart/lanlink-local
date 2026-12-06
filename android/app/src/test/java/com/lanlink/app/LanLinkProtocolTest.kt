@@ -40,7 +40,7 @@ class LanLinkProtocolTest {
             LanLinkProtocol.encodeFrame(ByteArray(0))
         }
         assertThrows(IOException::class.java) {
-            LanLinkProtocol.encodeFrame(ByteArray(65_537))
+            LanLinkProtocol.encodeFrame(ByteArray(262_145))
         }
     }
 

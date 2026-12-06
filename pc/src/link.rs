@@ -62,7 +62,7 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<Hub>) -> io::Result<()> {
         "server_nonce": server_nonce,
         "proto": protocol::PROTO_VERSION,
         "pairing_open": hub.pairing_is_open(),
-        "caps": ["handoff", "monitors", "stream", "input"]
+        "caps": ["handoff", "monitors", "stream", "input", "files", "clipboard"]
     });
     protocol::write_json_frame(&mut stream, &hello)?;
 
@@ -249,6 +249,7 @@ fn run_authenticated(mut stream: TcpStream, hub: &Arc<Hub>, auth: AuthSuccess) -
         tx.clone(),
         shutdown_socket,
     ));
+    hub.start_outgoing_files();
 
     let last_rx = Arc::new(Mutex::new(Instant::now()));
     let (stop_tx, stop_rx) = bounded::<()>(1);
@@ -340,7 +341,7 @@ fn run_authenticated(mut stream: TcpStream, hub: &Arc<Hub>, auth: AuthSuccess) -
 }
 
 fn handle_authenticated_message(
-    hub: &Hub,
+    hub: &Arc<Hub>,
     tx: &Sender<Value>,
     message: &Value,
     phone_ip: std::net::IpAddr,
@@ -549,6 +550,103 @@ fn handle_authenticated_message(
                     "phone displayed the first frame of stream {stream_id}"
                 ));
             }
+        }
+        "clipboard_text" => {
+            let request_id = request_id(message);
+            let Some(text) = string_field(message, "text") else {
+                send_error(
+                    tx,
+                    "bad_message",
+                    "Clipboard text is required",
+                    request_id,
+                    false,
+                );
+                return;
+            };
+            if text.is_empty() {
+                send_error(
+                    tx,
+                    "bad_message",
+                    "Clipboard text is empty",
+                    request_id,
+                    false,
+                );
+                return;
+            }
+            if text.len() > protocol::MAX_CLIPBOARD_BYTES {
+                send_error(
+                    tx,
+                    "payload_too_large",
+                    "Clipboard text exceeds 64 KiB",
+                    request_id,
+                    false,
+                );
+                return;
+            }
+            let ok = match crate::win32::set_clipboard_text(text) {
+                Ok(()) => {
+                    crate::logging::info(&format!(
+                        "phone clipboard copied to PC ({} bytes)",
+                        text.len()
+                    ));
+                    true
+                }
+                Err(error) => {
+                    crate::logging::error(&format!("clipboard write failed: {error}"));
+                    false
+                }
+            };
+            let _ = tx.try_send(json!({
+                "v": protocol::PROTO_VERSION,
+                "t": "clipboard_result",
+                "request_id": request_id,
+                "ok": ok
+            }));
+        }
+        "file_offer" => {
+            let request_id = request_id(message);
+            let direction = message
+                .get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or("to_pc");
+            if direction != "to_pc" {
+                send_error(
+                    tx,
+                    "bad_message",
+                    "Only to_pc file offers are accepted",
+                    request_id,
+                    false,
+                );
+                return;
+            }
+            let meta = match crate::file_transfer::FileMeta::from_control(message) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    send_error(tx, "bad_message", &error, request_id, false);
+                    return;
+                }
+            };
+            crate::logging::info(&format!(
+                "phone offers file: {} ({})",
+                meta.name,
+                crate::file_transfer::format_size(meta.size)
+            ));
+            if let Err(error) =
+                hub.start_upload_from_phone(meta, request_id.map(ToString::to_string), tx)
+            {
+                crate::logging::error(&format!("file upload setup failed: {error}"));
+            }
+        }
+        "file_result" => {
+            let transfer_id = message
+                .get("transfer_id")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let ok = message.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            crate::logging::info(&format!(
+                "phone reported file transfer {transfer_id}: {}",
+                if ok { "ok" } else { "failed" }
+            ));
         }
         "input" => {
             if matches!(

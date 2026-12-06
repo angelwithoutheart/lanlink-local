@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const PROTO_VERSION: u32 = 1;
-pub const MAX_JSON_FRAME: usize = 64 * 1024;
+pub const MAX_JSON_FRAME: usize = 256 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 const FRAME_TYPE_JSON: u8 = 1;
 
 type HmacSha256 = Hmac<Sha256>;

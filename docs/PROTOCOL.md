@@ -8,9 +8,10 @@
 | Порт | Транспорт | Bind | Назначение |
 |---|---|---|---|
 | 47820 | UDP | LAN | discovery |
-| 47821 | HTTP/TCP | `127.0.0.1` | API браузерного расширения |
+| 47821 | HTTP/TCP | `127.0.0.1` | API браузерного расширения и CLI |
 | 47822 | TCP | LAN | control/handoff/mouse/pairing |
 | 47823 | UDP | LAN | только H.264-видео |
+| 47824 | TCP | LAN | файловый канал по запросу (одна передача, одноразовый токен) |
 
 Видео не идёт через TCP 47822. TCP используется для управления, Handoff, `pli`, запросов ключевого кадра и списка мониторов. На обоих концах TCP включён `TCP_NODELAY`.
 
@@ -26,7 +27,7 @@
 
 ```json
 {"v":1,"t":"announce","pc_id":"...","name":"DESKTOP-ABC","link_port":47822,
- "proto":1,"pairing_open":false,"caps":["handoff","stream","input"],"nonce":"..."}
+ "proto":1,"pairing_open":false,"caps":["handoff","monitors","stream","input","files","clipboard"],"nonce":"..."}
 ```
 
 Android отправляет `discover` на `255.255.255.255:47820` и на directed broadcast каждого подходящего интерфейса. ПК отвечает unicast-ом, копируя `nonce`. Повторные/чужие nonce игнорируются. Пакет не более 1024 байт.
@@ -40,14 +41,14 @@ Android отправляет `discover` на `255.255.255.255:47820` и на dir
 8-байтовый заголовок кадра:
 
 ```text
-u32 payload_len   // LE, 0..65536
+u32 payload_len   // LE, 0..262144
 u8  type          // 1 = JSON; остальные зарезервированы
 u8  flags         // 0
 u16 channel       // 0
 payload           // UTF-8 JSON
 ```
 
-Каждый JSON имеет конверт `{"v":1,"t":"..."}`. Неизвестные поля игнорируются, неизвестный `t` считается `bad_message`. Максимум JSON-кадра — 64 КиБ. Запись кадра на каждую сторону сериализуется одним writer-ом.
+Каждый JSON имеет конверт `{"v":1,"t":"..."}`. Неизвестные поля игнорируются, неизвестный `t` считается `bad_message`. Максимум JSON-кадра — 256 КиБ. Запись кадра на каждую сторону сериализуется одним writer-ом.
 
 ## 4. Pairing и аутентификация
 
@@ -129,7 +130,7 @@ server_proof = Base64url(HMAC-SHA256(token, UTF8(server_msg)))
 
 ## 5. Отложенные задачи: `task` / `task_ack`
 
-ПК хранит в памяти **одну последнюю** задачу 120 секунд. Новая задача заменяет предыдущую. TTL проверяется лениво, без таймерного потока.
+ПК хранит в памяти FIFO-очередь задач. Каждая задача живёт 120 секунд; просроченные удаляются лениво, без таймерного потока. Одновременно «в полёте» находится только первая задача: следующая отправляется после `task_ack` или при повторном подключении телефона.
 
 ```json
 {"v":1,"t":"task","task_id":"...","kind":"handoff","expires_at_ms":1760000000000,
@@ -184,6 +185,72 @@ server_proof = Base64url(HMAC-SHA256(token, UTF8(server_msg)))
 
 ПК проверяет URL повторно и открывает его через `ShellExecuteW` в браузере по умолчанию. Ошибка: `url_invalid` / `open_failed`.
 
+### 6.1 Буфер обмена
+
+ПК → телефон, сразу после auth:
+
+```json
+{"v":1,"t":"clipboard_text","request_id":"...","source":"pc","text":"..."}
+```
+
+Телефон → ПК:
+
+```json
+{"v":1,"t":"clipboard_text","request_id":"...","source":"android","text":"..."}
+{"v":1,"t":"clipboard_result","request_id":"...","ok":true}
+```
+
+- Максимум — 64 КиБ UTF-8. Пустой текст и текст сверх лимита отклоняются (`bad_message` / `payload_too_large`).
+- При активном TCP ПК сразу пишет CF_UNICODETEXT и отвечает `clipboard_result`.
+- Если телефон офлайн, ПК ставит в FIFO-очередь задачу `kind:"clipboard"` с payload `{"text":"...","source":"pc"}`. Телефон применяет её через `task`, затем `task_ack`.
+- Android в foreground пишет буфер напрямую; в фоне дополнительно показывает notification с превью и кнопкой «Скопировать» (ограничение Android 10+ на фоновый доступ к clipboard).
+- Телефон → ПК: активное соединение или короткий одноразовый auth-сеанс; после успешной записи ПК отвечает `clipboard_result` с тем же `request_id`.
+
+### 6.2 Файлы
+
+Файлы идут отдельным TCP-каналом 47824. Порт открывается только на время одной передачи; управление и метаданные идут по 47822.
+
+Handshake клиента, который подключается к 47824:
+
+```text
+"LNLF" | u8 token_len | token[token_len]
+token = Base64url(32 случайных байта)
+```
+
+После handshake:
+
+- приёмник читает ровно `size` байт из сокета;
+- затем отправляет один статус-байт: `0` OK, `1` size mismatch, `2` I/O error, `3` bad token;
+- отправитель читает статус и закрывает соединение.
+
+Телефон → ПК:
+
+```json
+{"v":1,"t":"file_offer","direction":"to_pc","request_id":"...","name":"report.pdf",
+ "size":123456,"mime":"application/pdf"}
+```
+
+```json
+{"v":1,"t":"file_ready","request_id":"...","transfer_id":"...","token":"...","port":47824}
+```
+
+Если канал занят, ПК отвечает `{"t":"error","code":"file_busy","request_id":"...","retryable":true}`; Android повторяет запрос. ПК принимает файл в `%USERPROFILE%\Downloads\LanLink` (с уникальным именем), проверяет точный размер, после чего отправляет в control:
+
+```json
+{"v":1,"t":"file_result","transfer_id":"...","name":"report.pdf","size":123456,"ok":true}
+```
+
+ПК → телефон:
+
+```json
+{"v":1,"t":"file_offer","direction":"to_phone","transfer_id":"...","token":"...",
+ "port":47824,"name":"photo.jpg","size":654321,"mime":"image/jpeg"}
+```
+
+Телефон сам подключается к `ip:47824` из активной TCP-сессии, отправляет handshake и читает файл; ПК затем отправляет `file_result`. Android сохраняет в `Downloads/LanLink` через MediaStore, показывает прогресс в notification и открывает файл по нажатию. На Android 10+ разрешение на запись не требуется; на более старых версиях приём файлов недоступен.
+
+Имена нормализуются на обеих сторонах: убираются пути, control-символы и зарезервированные Windows-имена; при совпадении добавляется ` (1)`, ` (2)` и т.д. Максимальный размер одного файла — 4 ГиБ в обе стороны; Android принимает до 20 файлов за один `SEND_MULTIPLE`.
+
 ## 7. HTTP API расширения, 127.0.0.1:47821
 
 Сервер слушает только loopback. Проверяется `Host` = `127.0.0.1:47821` или `localhost:47821`.
@@ -224,7 +291,31 @@ Content-Type: application/json
 {"ok":true,"status":"queued","task_id":"...","expires_at_ms":1760000000000}
 ```
 
-Ошибки: `not_paired` (409), `url_invalid` (400), `unauthorized` (401 для неверного Bearer-токена, 403 для неизвестного ID / несовпадения Origin), `payload_too_large` (413), `bad_request` (400). Максимум тела — 16 КиБ.
+### 7.1 CLI ПК
+
+Второй экземпляр `lanlink.exe` пересылает аргументы уже запущенному агенту через loopback. Это нужно для контекстного меню «Отправить на LanLink» и ярлыка в «Отправить» Windows. Такие запросы не имеют `Origin` и обязаны нести локальный заголовок:
+
+```http
+POST /v1/files/send
+X-LanLink-CLI: 1
+Content-Type: application/json
+
+{"paths":["C:\\Users\\me\\Pictures\\a.jpg","C:\\Users\\me\\b.pdf"]}
+```
+
+```http
+POST /v1/clipboard/to-phone
+X-LanLink-CLI: 1
+Content-Type: application/json
+
+{"text":"..."}
+```
+
+- `files/send` ставит файлы в FIFO-очередь ПК; ответ `{"ok":true,"status":"sent|queued","count":N}`. Файлы отправляются по одному, после подключения телефона.
+- `clipboard/to-phone` отвечает `{"ok":true,"status":"delivered"}` или `{"ok":true,"status":"queued"}`.
+- Максимум тела CLI — 512 КиБ (JSON-экранирование текста). Без заголовка `X-LanLink-CLI: 1` endpoint отвечает 403; CORS-заголовки для него не выдаются.
+
+Ошибки: `not_paired` (409), `url_invalid` (400), `unauthorized` (401 для неверного Bearer-токена, 403 для неизвестного ID / несовпадения Origin), `payload_too_large` (413), `bad_request` (400). Максимум тела handoff — 16 КиБ.
 
 CORS/PNA:
 
@@ -388,19 +479,22 @@ Vary: Origin
 {"v":1,"t":"error","code":"bad_monitor","message":"Monitor not found","request_id":"...","retryable":false}
 ```
 
-Основные коды: `unsupported_version`, `bad_message`, `bad_frame`, `hello_timeout`, `auth_timeout`, `unauthorized`, `pairing_closed`, `pairing_invalid_code`, `pairing_rate_limited`, `not_paired`, `unknown_monitor`, `monitor_lost`, `stream_busy`, `stream_not_active`, `video_timeout`, `decoder_error`, `url_invalid`, `open_failed`, `internal_error`.
+Основные коды: `unsupported_version`, `bad_message`, `bad_frame`, `hello_timeout`, `auth_timeout`, `unauthorized`, `pairing_closed`, `pairing_invalid_code`, `pairing_rate_limited`, `not_paired`, `unknown_monitor`, `monitor_lost`, `stream_busy`, `stream_not_active`, `video_timeout`, `decoder_error`, `url_invalid`, `open_failed`, `file_busy`, `file_io`, `internal_error`.
 
 | Параметр | Значение |
 |---|---|
 | Pairing window | 90 с, 5 попыток |
 | Pending TTL | 120 с |
+| File offer / accept | 120 с |
 | Auth timeout | 5 с |
 | Heartbeat | 25 с / dead 70 с |
 | Decoder ready timeout | 8 с |
 | First video frame | повтор IDR через 700 мс, fail через 3 с |
 | Incomplete UDP frame | сброс через 150 мс |
 | PLI debounce | 300 мс |
-| Max control JSON | 64 КиБ |
+| Max control JSON | 256 КиБ |
+| Max clipboard | 64 КиБ UTF-8 |
+| Max file (both directions) | 4 ГиБ |
 | Max video AU | 4 МиБ |
 | Video fragment payload | 1200 байт |
 
@@ -410,4 +504,6 @@ Vary: Origin
 - Пароль/токены не пишутся в лог; URL по умолчанию не логируются.
 - Loopback HTTP недоступен из LAN; расширение имеет только loopback host permission. Для Chromium Origin проверяется точным ID, для Gecko — канонический `moz-extension://<uuid>` + фиксированный gecko.id; web-Origin допускается только с валидным Bearer-токеном.
 - Телефон не принимает произвольные URL из сети: `handoff_to_pc` доступен только после HMAC-auth.
+- Файловый порт 47824 принимает только handshake с одноразовым токеном, выданным по уже аутентифицированному control-соединению; токен живёт одну передачу. Приёмник проверяет точный размер и пишет только в Downloads/LanLink.
+- Loopback CLI-endpoint’ы требуют локальный заголовок `X-LanLink-CLI: 1`; браузерный запрос с таким заголовком не пройдёт CORS-preflight. Это защита от случайного вызова со страницы, но не от вредоносного локального процесса.
 - Ввод мыши — только явно включённый режим, только во время трансляции; нет глобального фонового управления.
