@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod battery_companion;
 mod browser_ext;
 mod config;
 mod discovery;

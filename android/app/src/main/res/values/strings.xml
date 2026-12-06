@@ -3,6 +3,10 @@
     <string name="app_name">LanLink</string>
     <string name="tagline">Ссылка с компьютера — на телефон</string>
     <string name="status_not_paired">Телефон не сопряжён</string>
+    <string name="battery_unknown">Батарея: —</string>
+    <string name="battery_level">Батарея: %1$d%%</string>
+    <string name="battery_charging">Батарея: %1$d%% ⚡</string>
+    <string name="battery_stale">Батарея: %1$d%% (последнее значение)</string>
     <string name="computer_label">Компьютер в локальной сети</string>
     <string name="scan">Найти компьютеры</string>
     <string name="pairing_code">Код сопряжения</string>
@@ -10,6 +14,24 @@
     <string name="pair">Сопрячь</string>
     <string name="forget">Забыть компьютер</string>
     <string name="monitors">Мониторы компьютера</string>
+    <string name="watch_screen">Смотреть экран компьютера</string>
     <string name="pair_hint">Откройте окно сопряжения в меню LanLink в трее Windows и введите код.</string>
-    <string name="footer">Соединение работает только в доверенной домашней Wi-Fi сети. Трансляция экрана пока не реализована.</string>
+    <string name="footer">Соединение работает только в доверенной домашней Wi-Fi сети. Трансляция экрана появится на следующем этапе.</string>
+
+    <string name="background_mode">Работать в фоне</string>
+    <string name="background_hint_off">Выключено: связь только пока открыто приложение. Так телефон не занимает память в фоне.</string>
+    <string name="background_hint_on">Включено: LanLink принимает ссылки в фоне и показывает постоянное уведомление.</string>
+    <string name="background_hint_unpaired">Фоновый режим станет доступен после сопряжения с компьютером.</string>
+    <string name="background_wait_pairing">Фоновый режим включится после сопряжения.</string>
+    <string name="background_notification_denied">Без разрешения на уведомления фоновый режим недоступен.</string>
+
+    <string name="share_no_url">В тексте нет ссылки http или https</string>
+    <string name="share_sending">Отправляю ссылку на ПК…</string>
+    <string name="share_sent">Ссылка отправлена на ПК</string>
+    <string name="share_failed">Не удалось отправить: %1$s</string>
+    <string name="share_pc_rejected">ПК не подтвердил открытие</string>
+
+    <string name="handoff_bad_url">Компьютер прислал некорректную ссылку</string>
+    <string name="handoff_open_failed">Не удалось открыть ссылку на телефоне</string>
+    <string name="handoff_timecode">Открываю с %1$s</string>
 </resources>

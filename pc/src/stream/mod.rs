@@ -1,13 +1,29 @@
-//! Video pipeline placeholder.
+//! H.264 screen streaming: DXGI Desktop Duplication, Media Foundation,
+//! UDP/47823 and mouse injection.
 //!
-//! Step 3 intentionally ships only the stream state machine and `stream_id`
-//! allocation. DXGI Desktop Duplication, Media Foundation H.264 encoding and
-//! the UDP/47823 sender will live in this module tree at the final stage.
-//! Keeping the controller separate now lets the tray, protocol and tests use
-//! one authoritative `stream_id` type without pulling in capture dependencies.
+//! The runtime is deliberately split in two layers:
+//! - [`manager::StreamRuntime`] is the protocol-facing state machine. It owns
+//!   `stream_id`, invites, control-mode gating and the worker thread handle.
+//! - [`pipeline`] is the capture/encode/send worker. It never touches the tray
+//!   or the TCP writer directly; it only uses its `Sender<serde_json::Value>`
+//!   and stop/force-IDR atomics.
+//!
+//! This keeps link-thread latency low and makes a stalled GPU call unable to
+//! deadlock the control connection.
 
-/// UDP port reserved for H.264 video. Not opened until capture is implemented.
+pub mod capture;
+pub mod encoder;
+pub mod input;
+pub mod manager;
+pub mod pipeline;
+pub mod udp;
+
+pub use manager::{StartError, StreamRuntime};
+
+/// UDP port reserved for H.264 video.
 pub const VIDEO_PORT: u16 = 47823;
+pub const FPS: u32 = 30;
+pub const BITRATE: u32 = 4_000_000;
 
 /// Random non-zero `u32`, shared by JSON control messages and the UDP header.
 pub type StreamId = u32;
@@ -18,7 +34,12 @@ pub enum Phase {
     Idle,
     /// `stream_invite` is queued/delivered; the phone viewer is not ready yet.
     AwaitingViewer,
-    // TODO(final stage): Negotiating, Streaming, Stopping.
+    /// `stream_start` is being prepared or `decoder_ready` was not received yet.
+    Negotiating,
+    /// First frame accepted; capture + encoder + UDP are running.
+    Streaming,
+    /// Reserved for the short synchronous teardown path.
+    Stopping,
 }
 
 #[derive(Debug, Default)]
@@ -28,10 +49,6 @@ pub struct StreamController {
 }
 
 impl StreamController {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn phase(&self) -> Phase {
         self.phase
     }
@@ -40,27 +57,31 @@ impl StreamController {
         self.stream_id
     }
 
-    /// Arms the pipeline stub with a fresh non-zero id.
-    pub fn invite(&mut self) -> StreamId {
-        let id = new_stream_id();
-        self.stream_id = Some(id);
+    /// Arms the pipeline for an invite. The wire `stream_id` is allocated only
+    /// when the viewer is ready, as required by the protocol.
+    pub fn invite(&mut self) {
+        self.stream_id = None;
         self.phase = Phase::AwaitingViewer;
-        id
     }
 
-    /// Stops any pending/active stream and returns the id that was in use.
+    pub fn begin(&mut self, stream_id: StreamId) {
+        self.stream_id = Some(stream_id);
+        self.phase = Phase::Negotiating;
+    }
+
+    pub fn decoder_ready(&mut self) {
+        if self.stream_id.is_some() {
+            self.phase = Phase::Streaming;
+        }
+    }
+
     pub fn reset(&mut self) -> Option<StreamId> {
         self.phase = Phase::Idle;
         self.stream_id.take()
     }
 
-    /// A monitor disappeared while a stream was pending/active.
-    pub fn monitor_lost(&mut self) -> Option<StreamId> {
-        if self.phase == Phase::Idle {
-            None
-        } else {
-            self.reset()
-        }
+    pub fn stop_endpoint(&mut self) {
+        self.phase = Phase::Stopping;
     }
 }
 
@@ -86,24 +107,20 @@ mod tests {
     }
 
     #[test]
-    fn invite_allocates_id_and_reset_clears_it() {
-        let mut controller = StreamController::new();
+    fn invite_does_not_allocate_wire_id_until_begin() {
+        let mut controller = StreamController::default();
         assert_eq!(controller.phase(), Phase::Idle);
-        let id = controller.invite();
-        assert_ne!(id, 0);
+        controller.invite();
         assert_eq!(controller.phase(), Phase::AwaitingViewer);
+        assert_eq!(controller.stream_id(), None);
+        let id = new_stream_id();
+        controller.begin(id);
+        assert_eq!(controller.phase(), Phase::Negotiating);
         assert_eq!(controller.stream_id(), Some(id));
+        controller.decoder_ready();
+        assert_eq!(controller.phase(), Phase::Streaming);
         assert_eq!(controller.reset(), Some(id));
         assert_eq!(controller.phase(), Phase::Idle);
         assert_eq!(controller.stream_id(), None);
-    }
-
-    #[test]
-    fn monitor_loss_only_resets_active_stream() {
-        let mut controller = StreamController::new();
-        assert_eq!(controller.monitor_lost(), None);
-        let id = controller.invite();
-        assert_eq!(controller.monitor_lost(), Some(id));
-        assert_eq!(controller.phase(), Phase::Idle);
     }
 }

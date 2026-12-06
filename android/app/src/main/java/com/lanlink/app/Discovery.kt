@@ -1,15 +1,15 @@
 package com.lanlink.app
 
+import android.content.Context
+import android.util.Log
 import org.json.JSONObject
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.InterfaceAddress
-import java.net.NetworkInterface
 import java.net.SocketTimeoutException
-import java.util.Collections
+
+private const val TAG = "LanLink"
 
 data class PcAnnounce(
     val pcId: String,
@@ -22,7 +22,22 @@ data class PcAnnounce(
 object Discovery {
     private const val DISCOVERY_PORT = 47820
 
-    fun scan(deviceId: String, deviceName: String, timeoutMs: Long = 2000): List<PcAnnounce> {
+    /**
+     * Шлёт discover только через активный Wi-Fi (LinkProperties).
+     * Без Wi-Fi возвращает пустой список, не пытаясь ходить через cellular/VPN.
+     */
+    fun scan(
+        context: Context,
+        deviceId: String,
+        deviceName: String,
+        timeoutMs: Long = 2000
+    ): List<PcAnnounce> {
+        val wifi = WifiNetworks(context)
+        val network = wifi.active()
+        if (network == null) {
+            Log.w(TAG, "discovery: active Wi-Fi network not found")
+            return emptyList()
+        }
         val nonce = LanLinkProtocol.randomB64(16)
         val request = JSONObject()
             .put("v", 1)
@@ -36,14 +51,29 @@ object Discovery {
         val results = LinkedHashMap<String, PcAnnounce>()
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
 
-        DatagramSocket().use { socket ->
+        // null = не биндиться в конструкторе: Network.bindSocket и fallback
+        // должны сами выбрать локальный адрес/порт.
+        val socket = try {
+            DatagramSocket(null as java.net.SocketAddress?)
+        } catch (error: Exception) {
+            Log.w(TAG, "discovery: cannot create UDP socket: ${error.message}")
+            return emptyList()
+        }
+        socket.use { socket ->
+            if (!wifi.bind(socket, network)) {
+                Log.w(TAG, "discovery: could not bind UDP socket to Wi-Fi")
+                return emptyList()
+            }
             socket.broadcast = true
-            for (target in broadcastTargets()) {
+            val targets = wifi.broadcastTargets(network)
+            for (target in targets) {
                 try {
                     socket.send(DatagramPacket(request, request.size, target, DISCOVERY_PORT))
-                } catch (_: IOException) {
+                } catch (error: IOException) {
+                    Log.w(TAG, "discovery: send to $target failed: ${error.message}")
                 }
             }
+            Log.i(TAG, "discovery: sent to $targets")
 
             val buffer = ByteArray(2048)
             while (System.nanoTime() < deadline) {
@@ -62,6 +92,7 @@ object Discovery {
                 }
             }
         }
+        Log.i(TAG, "discovery: ${results.size} computer(s) answered")
         return results.values.sortedBy { it.name.lowercase() }
     }
 
@@ -86,66 +117,4 @@ object Discovery {
             null
         }
     }
-
-    private fun broadcastTargets(): Set<InetAddress> {
-        val targets = LinkedHashSet<InetAddress>()
-        try {
-            targets.add(InetAddress.getByName("255.255.255.255"))
-        } catch (_: Exception) {
-        }
-        try {
-            // Host loopback from the standard Android emulator.
-            targets.add(InetAddress.getByName("10.0.2.2"))
-        } catch (_: Exception) {
-        }
-        try {
-            val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
-            for (networkInterface in interfaces) {
-                if (!networkInterface.isUp || networkInterface.isLoopback) {
-                    continue
-                }
-                val name = networkInterface.name.lowercase()
-                if (VIRTUAL_PREFIXES.any { name.startsWith(it) }) {
-                    continue
-                }
-                for (interfaceAddress in networkInterface.interfaceAddresses) {
-                    addBroadcast(interfaceAddress, targets)
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return targets
-    }
-
-    private fun addBroadcast(interfaceAddress: InterfaceAddress, targets: MutableSet<InetAddress>) {
-        val address = interfaceAddress.address
-        if (address !is Inet4Address || address.isLoopbackAddress || address.isLinkLocalAddress) {
-            return
-        }
-        val prefix = interfaceAddress.networkPrefixLength.toInt()
-        if (prefix !in 1..30) {
-            return
-        }
-        try {
-            val bytes = address.address
-            val ip = ((bytes[0].toInt() and 0xFF) shl 24) or
-                ((bytes[1].toInt() and 0xFF) shl 16) or
-                ((bytes[2].toInt() and 0xFF) shl 8) or
-                (bytes[3].toInt() and 0xFF)
-            val mask = -1 shl (32 - prefix)
-            val broadcast = ip or mask.inv()
-            val target = InetAddress.getByAddress(
-                byteArrayOf(
-                    ((broadcast ushr 24) and 0xFF).toByte(),
-                    ((broadcast ushr 16) and 0xFF).toByte(),
-                    ((broadcast ushr 8) and 0xFF).toByte(),
-                    (broadcast and 0xFF).toByte()
-                )
-            )
-            targets.add(target)
-        } catch (_: Exception) {
-        }
-    }
-
-    private val VIRTUAL_PREFIXES = listOf("tun", "rmnet", "ccmni", "p2p", "dummy", "v4-")
 }

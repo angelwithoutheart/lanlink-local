@@ -9,8 +9,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
+import android.widget.Toast
 
 class LinkService : Service(), LinkClient.Listener {
     companion object {
@@ -20,6 +23,8 @@ class LinkService : Service(), LinkClient.Listener {
         const val EXTRA_STATUS = "status"
         const val EXTRA_CONNECTED = "connected"
         const val EXTRA_MONITORS = "monitors"
+        const val EXTRA_BATTERY_LEVEL = "battery_level"
+        const val EXTRA_BATTERY_CHARGING = "battery_charging"
 
         private const val TAG = "LanLink"
         private const val CHANNEL_SERVICE = "lanlink_service"
@@ -38,6 +43,9 @@ class LinkService : Service(), LinkClient.Listener {
     @Volatile
     private var connected = false
 
+    @Volatile
+    private var lastBattery: PhoneBattery? = null
+
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
@@ -53,7 +61,7 @@ class LinkService : Service(), LinkClient.Listener {
         if (worker?.isAlive != true) {
             connected = false
             val deviceName = Build.MODEL.ifBlank { "Android" }
-            client = LinkClient(prefs, prefs.ensureDeviceId(), deviceName, this)
+            client = LinkClient(applicationContext, prefs, prefs.ensureDeviceId(), deviceName, this)
             worker = Thread({ client?.runBlocking() }, "lanlink-link").also { it.start() }
         } else {
             broadcastStatus(lastStatus, connected)
@@ -87,6 +95,7 @@ class LinkService : Service(), LinkClient.Listener {
     override fun onDisconnected() {
         connected = false
         lastStatus = "Нет связи с компьютером. Переподключение…"
+        StreamViewerActivity.deliverDisconnected()
         notifyService(lastStatus)
         broadcastStatus(lastStatus, false)
     }
@@ -107,14 +116,32 @@ class LinkService : Service(), LinkClient.Listener {
         broadcastStatus(lastStatus, connected, text)
     }
 
+    override fun onBattery(battery: PhoneBattery) {
+        lastBattery = battery
+        notifyService(lastStatus)
+        broadcastStatus(lastStatus, connected)
+    }
+
     override fun onTask(task: RemoteTask): Boolean {
+        if (task.kind == "stream_invite") {
+            if (task.payload.optString("monitor_id").isEmpty()) {
+                return false
+            }
+            try {
+                StreamLauncher.launchInvite(this, task)
+            } catch (error: Exception) {
+                Log.w(TAG, "cannot open stream viewer", error)
+                return false
+            }
+            return true
+        }
         if (task.kind != "handoff") {
             showUnsupportedTask()
             return false
         }
         val rawUrl = task.payload.optString("open_url")
             .ifEmpty { task.payload.optString("url") }
-        val uri = safeUrl(rawUrl)
+        val uri = HandoffPresenter.safeHttpUrl(rawUrl)
         if (uri == null) {
             lastStatus = "Компьютер прислал некорректную ссылку"
             notifyService(lastStatus)
@@ -127,7 +154,15 @@ class LinkService : Service(), LinkClient.Listener {
                 startActivity(
                     Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
-                lastStatus = "Ссылка открыта на телефоне"
+                HandoffPresenter.timecode(task)?.let { code ->
+                    val text = getString(R.string.handoff_timecode, code)
+                    lastStatus = text
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(applicationContext, text, Toast.LENGTH_SHORT).show()
+                    }
+                } ?: run {
+                    lastStatus = "Ссылка открыта на телефоне"
+                }
                 notifyService(lastStatus)
                 broadcastStatus(lastStatus, connected)
                 return true
@@ -135,8 +170,12 @@ class LinkService : Service(), LinkClient.Listener {
                 Log.w(TAG, "cannot open handoff URL", error)
             }
         }
-        showTaskNotification(task.taskId, uri, title)
-        lastStatus = "Ссылка с компьютера ждёт открытия"
+        showTaskNotification(task, uri, title)
+        lastStatus = if (HandoffPresenter.timecode(task) != null) {
+            "Ссылка с компьютера ждёт открытия (таймкод)"
+        } else {
+            "Ссылка с компьютера ждёт открытия"
+        }
         notifyService(lastStatus)
         broadcastStatus(lastStatus, connected)
         return true
@@ -145,24 +184,24 @@ class LinkService : Service(), LinkClient.Listener {
     override fun onFatal(message: String) {
         connected = false
         lastStatus = message
+        StreamViewerActivity.deliverDisconnected()
         notifyService(message)
         broadcastStatus(message, false)
     }
 
-    private fun safeUrl(raw: String): Uri? {
-        if (raw.isBlank()) {
-            return null
-        }
-        return try {
-            val uri = Uri.parse(raw)
-            if ((uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrEmpty()) {
-                uri
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
-        }
+    override fun onStreamStart(start: StreamStart) {
+        StreamViewerActivity.deliverStart(start)
+    }
+
+    override fun onStreamStop(stop: StreamStop) {
+        StreamViewerActivity.deliverStop(stop)
+    }
+
+    override fun onServerError(code: String, message: String) {
+        StreamViewerActivity.deliverServerError(code, message)
+        lastStatus = if (message.isBlank()) "Ошибка компьютера: $code" else message
+        notifyService(lastStatus)
+        broadcastStatus(lastStatus, connected)
     }
 
     private fun showUnsupportedTask() {
@@ -177,7 +216,7 @@ class LinkService : Service(), LinkClient.Listener {
         val notification = Notification.Builder(this, CHANNEL_TASKS)
             .setSmallIcon(R.drawable.ic_stat_lanlink)
             .setContentTitle("LanLink")
-            .setContentText("Компьютер предлагает трансляцию, но просмотр пока не реализован.")
+            .setContentText("Компьютер прислал неизвестную задачу.")
             .setContentIntent(pending)
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_MESSAGE)
@@ -185,18 +224,20 @@ class LinkService : Service(), LinkClient.Listener {
         notifier.notify(NOTIFICATION_TASK, notification)
     }
 
-    private fun showTaskNotification(taskId: String, uri: Uri, title: String) {
+    private fun showTaskNotification(task: RemoteTask, uri: Uri, title: String) {
         val openIntent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val pending = PendingIntent.getActivity(
             this,
-            taskId.hashCode(),
+            task.taskId.hashCode(),
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val text = title.ifEmpty { uri.host ?: "Ссылка с компьютера" }
+        val base = title.ifEmpty { uri.host ?: "Ссылка с компьютера" }
+        val timecode = HandoffPresenter.timecode(task)
+        val text = if (timecode != null) "$base · таймкод $timecode" else base
         val notification = Notification.Builder(this, CHANNEL_TASKS)
             .setSmallIcon(R.drawable.ic_stat_lanlink)
-            .setContentTitle("Ссылка с компьютера")
+            .setContentTitle(if (timecode != null) "Ссылка с компьютера · $timecode" else "Ссылка с компьютера")
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(pending)
@@ -256,8 +297,15 @@ class LinkService : Service(), LinkClient.Listener {
     }
 
     private fun notifyService(text: String) {
+        val battery = lastBattery
+        val display = if (connected && battery != null) {
+            val charge = if (battery.charging) " ⚡" else ""
+            "$text · ${battery.level}%$charge"
+        } else {
+            text
+        }
         getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_SERVICE, buildServiceNotification(text))
+            .notify(NOTIFICATION_SERVICE, buildServiceNotification(display))
     }
 
     private fun broadcastStatus(text: String, isConnected: Boolean, monitors: String? = null) {
@@ -267,6 +315,10 @@ class LinkService : Service(), LinkClient.Listener {
             .putExtra(EXTRA_CONNECTED, isConnected)
         if (monitors != null) {
             intent.putExtra(EXTRA_MONITORS, monitors)
+        }
+        lastBattery?.let { battery ->
+            intent.putExtra(EXTRA_BATTERY_LEVEL, battery.level)
+            intent.putExtra(EXTRA_BATTERY_CHARGING, battery.charging)
         }
         sendBroadcast(intent)
     }

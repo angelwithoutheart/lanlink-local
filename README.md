@@ -44,10 +44,11 @@ powershell -ExecutionPolicy Bypass -File extension/build.ps1
 
 ```powershell
 cd android
-gradle :app:assembleDebug
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
 ```
 
-Нужен Android SDK и установленный Gradle; wrapper в репозиторий не включён.
+Нужны Android SDK и JDK 17. Gradle wrapper уже в репозитории; путь к SDK задаётся
+в `android/local.properties` (`sdk.dir=...`).
 
 ## Проверки
 
@@ -60,6 +61,8 @@ cargo build --release
 cd ..
 powershell -ExecutionPolicy Bypass -File tools/smoke_http_browsers.ps1
 powershell -ExecutionPolicy Bypass -File tools/measure_memory.ps1
+cd android
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug
 ```
 
 Smoke-тест проверяет Chrome/Zen CORS, preflight, общий токен, handoff,
@@ -74,7 +77,8 @@ Smoke-тест проверяет Chrome/Zen CORS, preflight, общий ток�
 
 ## Статус
 
-Работают discovery, pairing, handoff URL/позиции видео, управление мониторами и
+Работают discovery, pairing, handoff URL/позиции видео, управление мониторами,
+статус батареи телефона в приложении и трее (плюс карточка для BatteryHub) и
 браузерное расширение. Захват экрана, H.264-кодирование и видео-стриминг пока
 развиваются в `pc/src/stream/`.
 

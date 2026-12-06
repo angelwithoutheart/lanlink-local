@@ -5,11 +5,11 @@
     android:fillViewport="true">
 
     <LinearLayout
+        android:id="@+id/mainContent"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:paddingLeft="24dp"
-        android:paddingTop="28dp"
         android:paddingRight="24dp"
         android:paddingBottom="28dp">
 
@@ -39,6 +39,37 @@
             android:textColor="@color/lanlink_text"
             android:textSize="17sp"
             android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/batteryText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/card_bg"
+            android:text="@string/battery_unknown"
+            android:textColor="@color/lanlink_blue_dark"
+            android:textSize="15sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <Switch
+            android:id="@+id/backgroundSwitch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:minHeight="48dp"
+            android:text="@string/background_mode"
+            android:textColor="@color/lanlink_text"
+            android:textSize="16sp" />
+
+        <TextView
+            android:id="@+id/backgroundHint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/background_hint_off"
+            android:textColor="@color/lanlink_muted"
+            android:textSize="13sp" />
 
         <TextView
             android:layout_width="wrap_content"
@@ -125,6 +156,17 @@
             android:layout_marginTop="6dp"
             android:textColor="@color/lanlink_text"
             android:textSize="15sp"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/watchButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:backgroundTint="@color/lanlink_blue"
+            android:text="@string/watch_screen"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF"
             android:visibility="gone" />
 
         <Button

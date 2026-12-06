@@ -1,11 +1,13 @@
+use crate::battery_companion;
 use crate::browser_ext;
 use crate::config::{self, Config, PairedPhone};
-use crate::model::{Delivery, MonitorInfo, PendingTask, UiSnapshot};
+use crate::logging;
+use crate::model::{BatteryState, Delivery, MonitorInfo, PendingTask, UiSnapshot};
 use crate::protocol::{self, b64_decode, random_id, random_token};
-use crate::stream::{Phase, StreamController, StreamId};
+use crate::stream::{Phase, StartError, StreamId, StreamRuntime};
 use crate::window;
 use crossbeam_channel::Sender;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -14,6 +16,9 @@ use thiserror::Error;
 
 const PAIRING_TTL: Duration = Duration::from_secs(90);
 const MAX_PAIR_ATTEMPTS: u8 = 5;
+const BATTERY_EXPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const LOW_BATTERY_PERCENT: u8 = 15;
+const LOW_BATTERY_REARM_PERCENT: u8 = 25;
 
 pub struct PhoneConn {
     pub conn_id: String,
@@ -69,12 +74,16 @@ struct Core {
     phone: Option<PhoneConn>,
     pending: Option<PendingTask>,
     monitors: Vec<MonitorInfo>,
-    stream: StreamController,
+    battery: Option<BatteryState>,
+    battery_exported_at: Option<Instant>,
+    low_battery_armed: bool,
+    low_battery_pending: bool,
 }
 
 pub struct Hub {
     config: Mutex<Config>,
     core: Mutex<Core>,
+    stream: StreamRuntime,
     dir: PathBuf,
 }
 
@@ -139,8 +148,12 @@ impl Hub {
                 phone: None,
                 pending: None,
                 monitors: Vec::new(),
-                stream: StreamController::new(),
+                battery: None,
+                battery_exported_at: None,
+                low_battery_armed: true,
+                low_battery_pending: false,
             }),
+            stream: StreamRuntime::new(),
             dir,
         }
     }
@@ -247,6 +260,10 @@ impl Hub {
 
         core.pairing.open = false;
         core.pairing.code.clear();
+        core.battery = None;
+        core.battery_exported_at = None;
+        core.low_battery_armed = true;
+        core.low_battery_pending = false;
         drop(core);
 
         let token = random_token();
@@ -316,6 +333,9 @@ impl Hub {
         if let Some(previous) = core.phone.take() {
             previous.close();
         }
+        if let Some(battery) = core.battery.as_mut() {
+            battery.online = false;
+        }
         let conn_id = phone.conn_id.clone();
         core.phone = Some(phone);
         let pending = core
@@ -337,7 +357,7 @@ impl Hub {
     }
 
     pub fn detach_phone(&self, conn_id: &str) {
-        let changed = self
+        let (changed, cached_level) = self
             .core
             .lock()
             .map(|mut core| {
@@ -345,15 +365,118 @@ impl Hub {
                     .phone
                     .as_ref()
                     .is_some_and(|phone| phone.conn_id == conn_id);
+                let mut cached_level = None;
                 if matches {
                     core.phone.take();
-                    core.stream.reset();
+                    if let Some(battery) = core.battery.as_mut() {
+                        battery.online = false;
+                        cached_level = Some(battery.level);
+                    }
                 }
-                matches
+                (matches, cached_level)
             })
-            .unwrap_or(false);
+            .unwrap_or((false, None));
         if changed {
+            if self.stream.phone_disconnected() {
+                logging::info("stream stopped because the phone disconnected");
+            }
+            if let Some(level) = cached_level {
+                logging::info(&format!("phone disconnected; cached battery {level}%"));
+            }
             window::wake_ui();
+        }
+    }
+
+    pub fn set_battery(&self, level: u8, charging: bool) {
+        if level > 100 {
+            return;
+        }
+        {
+            let Ok(mut core) = self.core.lock() else {
+                return;
+            };
+            let battery = core.battery.get_or_insert(BatteryState {
+                level,
+                charging,
+                online: true,
+            });
+            battery.level = level;
+            battery.charging = charging;
+            battery.online = true;
+            if level > LOW_BATTERY_REARM_PERCENT {
+                core.low_battery_armed = true;
+            } else if level <= LOW_BATTERY_PERCENT && !charging && core.low_battery_armed {
+                core.low_battery_armed = false;
+                core.low_battery_pending = true;
+                crate::logging::info(&format!("low phone battery: {level}%"));
+            }
+        }
+        let _ = self.refresh_battery_companion(true);
+        window::wake_ui();
+    }
+
+    pub fn take_low_battery_notification(&self) -> bool {
+        self.core
+            .lock()
+            .map(|mut core| std::mem::take(&mut core.low_battery_pending))
+            .unwrap_or(false)
+    }
+
+    /// Rewrites the BatteryHub card on a fresh battery reading, and at most every
+    /// five minutes from the active session heartbeat.
+    pub fn refresh_battery_companion(&self, force: bool) -> bool {
+        let (enabled, paired_name) = match self.config.lock() {
+            Ok(config) => (
+                config.export_battery_companion,
+                config
+                    .paired
+                    .as_ref()
+                    .map(|phone| phone.device_name.clone()),
+            ),
+            Err(_) => return false,
+        };
+        if !enabled {
+            return false;
+        }
+
+        let now = Instant::now();
+        let (name, level, charging) = {
+            let Ok(core) = self.core.lock() else {
+                return false;
+            };
+            let Some(battery) = core.battery.as_ref().filter(|battery| battery.online) else {
+                return false;
+            };
+            if !force
+                && core
+                    .battery_exported_at
+                    .is_some_and(|at| now.duration_since(at) < BATTERY_EXPORT_INTERVAL)
+            {
+                return false;
+            }
+            let Some(name) = core
+                .phone
+                .as_ref()
+                .map(|phone| phone.device_name.clone())
+                .or(paired_name)
+            else {
+                return false;
+            };
+            (name, battery.level, battery.charging)
+        };
+
+        let result = battery_companion::export(&name, level, charging);
+        if let Ok(mut core) = self.core.lock() {
+            // Back off for five minutes even after a sharing violation; a locked
+            // destination must not turn the heartbeat into a log flood.
+            core.battery_exported_at = Some(now);
+        }
+        match result {
+            Ok(_) => true,
+            Err(error) => {
+                crate::logging::error(&format!("battery companion export failed: {error}"));
+                false
+            }
         }
     }
 
@@ -409,11 +532,15 @@ impl Hub {
                     phone.close();
                 }
                 core.pending = None;
-                core.stream.reset();
+                core.battery = None;
+                core.battery_exported_at = None;
+                core.low_battery_armed = true;
+                core.low_battery_pending = false;
                 core.pairing.open = false;
                 core.pairing.code.clear();
             }
         }
+        self.stream.phone_disconnected();
         let _ = self.config.lock().map(|mut config| {
             config.paired = None;
             let _ = config::save(&self.dir, &config);
@@ -450,14 +577,18 @@ impl Hub {
             .map(|config| config.selected_monitor_id.clone())
             .unwrap_or(None);
         let selected = choose_monitor(&monitors, previous.as_deref());
-        if let Ok(mut core) = self.core.lock() {
-            if core.stream.phase() != Phase::Idle && selected.as_deref() != previous.as_deref() {
-                if let Some(stream_id) = core.stream.monitor_lost() {
-                    crate::logging::error(&format!(
-                        "monitor lost during stream {stream_id}; capture stub stopped"
-                    ));
-                }
+        let active = self.stream.active_monitor_id();
+        if let Some(active_id) = active
+            .as_deref()
+            .filter(|active_id| !monitors.iter().any(|monitor| monitor.id == *active_id))
+        {
+            if self.stream.monitor_lost() {
+                logging::error(&format!(
+                    "monitor {active_id} lost during stream; capture stopped"
+                ));
             }
+        }
+        if let Ok(mut core) = self.core.lock() {
             core.monitors = monitors;
         }
         if previous != selected {
@@ -467,7 +598,7 @@ impl Hub {
                 saved = config::save(&self.dir, &config).is_ok();
             }
             if !saved {
-                crate::logging::error("could not persist selected monitor");
+                logging::error("could not persist selected monitor");
             }
         }
         window::wake_ui();
@@ -506,27 +637,132 @@ impl Hub {
         true
     }
 
-    pub fn toggle_stream_stub(&self) -> Phase {
-        let mut transition: Option<(&str, StreamId)> = None;
-        let phase = if let Ok(mut core) = self.core.lock() {
-            if core.stream.phase() == Phase::Idle {
-                let stream_id = core.stream.invite();
-                transition = Some(("armed", stream_id));
-                core.stream.phase()
-            } else {
-                if let Some(stream_id) = core.stream.reset() {
-                    transition = Some(("stopped", stream_id));
-                }
-                core.stream.phase()
+    pub fn toggle_stream(&self) -> Phase {
+        if self.stream.is_active() {
+            if self.stream.stop("user_tray", false) {
+                logging::info("stream stopped from tray");
             }
-        } else {
-            Phase::Idle
+            window::wake_ui();
+            return self.stream.phase();
+        }
+        let Some(monitor_id) = self.selected_monitor_id() else {
+            logging::error("no monitor selected for stream invite");
+            return Phase::Idle;
         };
-        if let Some((action, stream_id)) = transition {
-            crate::logging::info(&format!("stream stub {action}: stream_id={stream_id}"));
+        let Some(monitor) = self.monitor_by_id(&monitor_id) else {
+            logging::error("selected monitor is not available");
+            return Phase::Idle;
+        };
+        let task = PendingTask::new(
+            "stream_invite",
+            json!({
+                "monitor_id": monitor.id,
+                "monitor_label": monitor.label,
+                "width": monitor.width,
+                "height": monitor.height
+            }),
+        );
+        let task_id = task.task_id.clone();
+        if !self.stream.invite(monitor, Some(task_id)) {
+            return self.stream.phase();
+        }
+        match self.queue_task(task) {
+            Ok(Delivery::Delivered) => logging::info("stream invite delivered to phone"),
+            Ok(Delivery::Queued) => logging::info("stream invite queued for phone"),
+            Err(error) => {
+                logging::error(&format!("could not queue stream invite: {error}"));
+                self.stream.cancel_invite();
+            }
         }
         window::wake_ui();
-        phase
+        self.stream.phase()
+    }
+
+    fn monitor_by_id(&self, monitor_id: &str) -> Option<MonitorInfo> {
+        self.core.lock().ok().and_then(|core| {
+            core.monitors
+                .iter()
+                .find(|monitor| monitor.id == monitor_id)
+                .cloned()
+        })
+    }
+
+    pub fn request_stream(
+        &self,
+        monitor_id: &str,
+        phone_ip: std::net::IpAddr,
+        udp_port: u16,
+        sender: Sender<Value>,
+    ) -> Result<StreamId, StartError> {
+        if self.stream.is_active() {
+            return Err(StartError::Busy);
+        }
+        let monitor = self
+            .monitor_by_id(monitor_id)
+            .ok_or(StartError::UnknownMonitor)?;
+        let stream_id = self
+            .stream
+            .request_stream(monitor, phone_ip, udp_port, sender)?;
+        self.select_monitor(monitor_id);
+        logging::info(&format!(
+            "phone initiated stream {stream_id} on {monitor_id}"
+        ));
+        Ok(stream_id)
+    }
+
+    pub fn stream_ready(
+        &self,
+        task_id: Option<&str>,
+        phone_ip: std::net::IpAddr,
+        udp_port: u16,
+        sender: Sender<Value>,
+    ) -> Result<StreamId, StartError> {
+        let stream_id = self
+            .stream
+            .stream_ready(task_id, phone_ip, udp_port, sender)?;
+        logging::info(&format!("phone ready for invited stream {stream_id}"));
+        Ok(stream_id)
+    }
+
+    pub fn switch_monitor(
+        &self,
+        monitor_id: &str,
+        phone_ip: std::net::IpAddr,
+        sender: Sender<Value>,
+    ) -> Result<StreamId, StartError> {
+        let monitor = self
+            .monitor_by_id(monitor_id)
+            .ok_or(StartError::UnknownMonitor)?;
+        let stream_id = self.stream.switch_monitor(monitor, phone_ip, sender)?;
+        self.select_monitor(monitor_id);
+        logging::info(&format!(
+            "stream switched to {monitor_id} with stream {stream_id}"
+        ));
+        Ok(stream_id)
+    }
+
+    pub fn decoder_ready(&self, stream_id: StreamId) -> Result<(), StartError> {
+        self.stream.decoder_ready(stream_id)
+    }
+
+    pub fn video_started(&self, stream_id: StreamId) {
+        self.stream.video_started(stream_id);
+    }
+
+    pub fn request_keyframe(&self, stream_id: StreamId) -> Result<(), StartError> {
+        self.stream.request_keyframe(stream_id)
+    }
+
+    pub fn set_control_mode(&self, enabled: bool) -> bool {
+        self.stream.set_control_mode(enabled)
+    }
+
+    pub fn apply_input(&self, message: &Value) -> Result<(), String> {
+        self.stream.apply_input(message)
+    }
+
+    pub fn phone_viewer_closed(&self) -> bool {
+        self.stream.stop("viewer_closed", false)
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
@@ -564,6 +800,7 @@ impl Hub {
                 .filter(|task| !task.expired())
                 .map(|task| task.kind.clone())
         });
+        let (stream, stream_id) = self.stream.snapshot();
         UiSnapshot {
             paired_name: config
                 .as_ref()
@@ -579,12 +816,10 @@ impl Hub {
             selected_monitor_id: config
                 .as_ref()
                 .and_then(|config| config.selected_monitor_id.clone()),
+            battery: core.as_ref().and_then(|core| core.battery.clone()),
             pending_kind,
-            stream: core
-                .as_ref()
-                .map(|core| core.stream.phase())
-                .unwrap_or(Phase::Idle),
-            stream_id: core.as_ref().and_then(|core| core.stream.stream_id()),
+            stream,
+            stream_id,
         }
     }
 }
@@ -656,6 +891,43 @@ mod tests {
     }
 
     #[test]
+    fn low_battery_notification_latches_and_rearms() {
+        let dir = std::env::temp_dir().join(format!("lanlink-test-{}", random_id()));
+        let hub = Hub::new(
+            Config {
+                version: 1,
+                pc_id: "test-pc".to_string(),
+                pc_name: "Test PC".to_string(),
+                paired: None,
+                extension_token: random_token(),
+                extension_id: None,
+                selected_monitor_id: None,
+                export_battery_companion: false,
+            },
+            dir.clone(),
+        );
+
+        hub.set_battery(80, false);
+        assert!(!hub.take_low_battery_notification());
+        hub.set_battery(14, false);
+        assert_eq!(hub.snapshot().battery.as_ref().map(|b| b.level), Some(14));
+        assert!(hub.take_low_battery_notification());
+        hub.set_battery(12, false);
+        assert!(!hub.take_low_battery_notification());
+        hub.set_battery(30, false);
+        assert!(!hub.take_low_battery_notification());
+        hub.set_battery(15, true);
+        assert!(!hub.take_low_battery_notification());
+        hub.set_battery(15, false);
+        assert!(hub.take_low_battery_notification());
+        assert!(!hub.take_low_battery_notification());
+
+        hub.set_battery(101, false);
+        assert_eq!(hub.snapshot().battery.as_ref().map(|b| b.level), Some(15));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn display_change_stops_stream_when_selected_monitor_disappears() {
         let dir = std::env::temp_dir().join(format!("lanlink-test-{}", random_id()));
         let hub = Hub::new(
@@ -667,13 +939,14 @@ mod tests {
                 extension_token: random_token(),
                 extension_id: None,
                 selected_monitor_id: None,
+                export_battery_companion: false,
             },
             dir.clone(),
         );
         hub.set_monitors(vec![monitor("a", true), monitor("b", false)]);
         assert!(hub.select_monitor("b"));
-        assert_eq!(hub.toggle_stream_stub(), Phase::AwaitingViewer);
-        assert!(hub.snapshot().stream_id.is_some());
+        assert!(hub.stream.invite(monitor("b", false), None));
+        assert_eq!(hub.snapshot().stream, Phase::AwaitingViewer);
 
         hub.set_monitors(vec![monitor("a", true)]);
 

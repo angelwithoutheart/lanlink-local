@@ -15,6 +15,13 @@ pub struct MonitorInfo {
 }
 
 #[derive(Clone, Debug)]
+pub struct BatteryState {
+    pub level: u8,
+    pub charging: bool,
+    pub online: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct PendingTask {
     pub task_id: String,
     pub kind: String,
@@ -62,6 +69,7 @@ pub struct UiSnapshot {
     pub pairing_remaining_secs: Option<u64>,
     pub monitors: Vec<MonitorInfo>,
     pub selected_monitor_id: Option<String>,
+    pub battery: Option<BatteryState>,
     pub pending_kind: Option<String>,
     pub stream: crate::stream::Phase,
     pub stream_id: Option<crate::stream::StreamId>,

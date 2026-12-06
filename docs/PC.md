@@ -27,7 +27,8 @@ Media Foundation encoder и UDP-отправка кадров ещё не под
 | `discovery.rs` | UDP discovery и announce, rate-limit по IP |
 | `protocol.rs` | 8-байтный JSON-фрейм, Base64url, HMAC-SHA256, ошибки |
 | `config.rs` | `%APPDATA%\LanLink\config.json`, paired phone, extension token |
-| `hub.rs` | единое состояние: pairing, phone session, pending task, monitors, stream |
+| `battery_companion.rs` | Adaptive Card с зарядом телефона для BatteryHub/Phone Link |
+| `hub.rs` | единое состояние: pairing, phone session, battery, pending task, monitors, stream |
 | `link.rs` | TCP accept, hello, pair/auth, heartbeat, control-команды |
 | `browser_ext.rs` | Chrome ID/key, gecko.id, `moz-extension://` UUID и CORS-политика |
 | `http_api.rs` | register extension, handoff/to-phone, CORS/PNA, Host-check |
@@ -55,6 +56,21 @@ Media Foundation encoder и UDP-отправка кадров ещё не под
 5. `auth_ok` возвращает `session_id` и `server_proof`; телефон обязан проверить proof.
 6. Неверный код: 5 попыток на окно, затем `pairing_rate_limited`.
 7. Heartbeat: ping каждые 25 с, мёртвая сессия после 70 с без трафика.
+
+## Батарея телефона
+
+- После auth телефон присылает `battery_status` с `level` и `charging`; ПК хранит
+  последнее значение в `Hub` и помечает его offline при разрыве TCP.
+- Трей показывает строку «Батарея: …%», молнию при зарядке и кэш после отключения.
+- `export_battery_companion` (по умолчанию `true`) пишет Adaptive Card в
+  `%LOCALAPPDATA%\Packages\Microsoft.YourPhone_8wekyb3d8bbwe\LocalState\StartMenu\StartMenuCompanion.json`.
+  Файл обновляется атомарно: имя, процент и `tooltip` с `charging`; BatteryHub
+  читает его без своей сети. Обновление — сразу при изменении и не реже раза в
+  5 минут по heartbeat. После отключения данные стареют (BatteryHub: 3 часа).
+- При заряде `<= 15%` показывается одно уведомление в трее; повтор — после
+  роста выше `25%`. Уведомление использует стабильный GUID иконки, второй
+  экземпляр в трее не создаётся.
+- В памяти и на диске нет истории заряда; только последнее значение.
 
 ## Задачи и handoff
 

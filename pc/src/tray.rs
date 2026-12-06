@@ -1,5 +1,5 @@
 use crate::hub::Hub;
-use crate::model::UiSnapshot;
+use crate::model::{BatteryState, UiSnapshot};
 use crate::stream::Phase;
 use crate::window;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ impl TrayApp {
         let icon = make_icon().map_err(|error| format!("tray icon: {error}"))?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_guid(crate::win32::TRAY_GUID)
             .with_tooltip(tooltip)
             .with_icon(icon)
             .with_menu_on_left_click(true)
@@ -37,7 +38,17 @@ impl TrayApp {
         let menu = build_menu(&snapshot, &self.hub.pc_name());
         self.tray.set_menu(Some(Box::new(menu)));
         let tooltip = build_tooltip(&snapshot);
-        let _ = self.tray.set_tooltip(Some(tooltip));
+        crate::win32::set_tray_tooltip(&tooltip);
+        if self.hub.take_low_battery_notification() {
+            if let Some(battery) = snapshot.battery.as_ref().filter(|battery| battery.online) {
+                let name = snapshot.phone_online.as_deref().unwrap_or("телефон");
+                crate::logging::info(&format!(
+                    "low battery notification shown: {}%",
+                    battery.level
+                ));
+                crate::win32::notify_low_battery(name, battery.level);
+            }
+        }
     }
 
     pub fn drain_menu_events(&self) {
@@ -84,10 +95,12 @@ impl TrayApp {
                 true
             }
             "stream_toggle" => {
-                let phase = self.hub.toggle_stream_stub();
+                let phase = self.hub.toggle_stream();
                 match phase {
-                    Phase::AwaitingViewer => crate::logging::info("stream stub armed"),
-                    Phase::Idle => crate::logging::info("stream stub stopped"),
+                    Phase::AwaitingViewer => crate::logging::info("stream invite armed"),
+                    Phase::Negotiating | Phase::Streaming => crate::logging::info("stream active"),
+                    Phase::Stopping => crate::logging::info("stream stopping"),
+                    Phase::Idle => crate::logging::info("stream stopped"),
                 }
                 self.rebuild();
                 true
@@ -123,6 +136,12 @@ fn build_menu(snapshot: &UiSnapshot, pc_name: &str) -> Menu {
         &menu,
         &MenuItem::with_id("status_phone", phone_status, false, None),
     );
+    if let Some(battery) = &snapshot.battery {
+        append_item(
+            &menu,
+            &MenuItem::with_id("status_battery", battery_label(battery), false, None),
+        );
+    }
     append_item(
         &menu,
         &MenuItem::with_id("status_pc", format!("Компьютер: {pc_name}"), false, None),
@@ -200,8 +219,9 @@ fn build_menu(snapshot: &UiSnapshot, pc_name: &str) -> Menu {
     append_item(&menu, &monitor_menu);
 
     let stream_label = match snapshot.stream {
-        Phase::Idle => "Запустить трансляцию (заглушка)",
-        Phase::AwaitingViewer => "Остановить трансляцию (заглушка)",
+        Phase::Idle => "Запустить трансляцию",
+        Phase::AwaitingViewer => "Остановить приглашение",
+        Phase::Negotiating | Phase::Streaming | Phase::Stopping => "Остановить трансляцию",
     };
     append_item(
         &menu,
@@ -213,16 +233,23 @@ fn build_menu(snapshot: &UiSnapshot, pc_name: &str) -> Menu {
         ),
     );
     if snapshot.stream != Phase::Idle {
+        let phase_label = match snapshot.stream {
+            Phase::AwaitingViewer => "ожидание телефона",
+            Phase::Negotiating => "согласование",
+            Phase::Streaming => "идёт",
+            Phase::Stopping => "остановка",
+            Phase::Idle => "",
+        };
         let stream_id = snapshot
             .stream_id
-            .map(|id| format!(" · stream_id {id}"))
+            .map(|id| format!(" · #{id}"))
             .unwrap_or_default();
         append_item(
             &menu,
             &MenuItem::with_id(
                 "stream_hint",
                 format!(
-                    "Видеоконвейер ещё не реализован · UDP {}{stream_id}",
+                    "Трансляция: {phase_label}{stream_id} · UDP {}",
                     crate::stream::VIDEO_PORT
                 ),
                 false,
@@ -235,17 +262,34 @@ fn build_menu(snapshot: &UiSnapshot, pc_name: &str) -> Menu {
     menu
 }
 
+fn battery_label(battery: &BatteryState) -> String {
+    let charge = if battery.charging { " ⚡" } else { "" };
+    if battery.online {
+        format!("Батарея: {}%{charge}", battery.level)
+    } else {
+        format!("Батарея: {}%{charge} · не в сети", battery.level)
+    }
+}
+
 fn build_tooltip(snapshot: &UiSnapshot) -> String {
     if let Some(code) = &snapshot.pairing_code {
         return format!("LanLink · код {code}");
     }
     if let Some(name) = &snapshot.phone_online {
+        if let Some(battery) = &snapshot.battery {
+            let charge = if battery.charging { " ⚡" } else { "" };
+            return format!("LanLink · {name}: {}%{charge}", battery.level);
+        }
         return format!("LanLink · {name} подключён");
     }
     if let Some(stream_id) = snapshot.stream_id {
-        return format!("LanLink · трансляция-заглушка #{stream_id}");
+        return format!("LanLink · трансляция #{stream_id}");
     }
     if let Some(name) = &snapshot.paired_name {
+        if let Some(battery) = &snapshot.battery {
+            let charge = if battery.charging { " ⚡" } else { "" };
+            return format!("LanLink · {name}: {}%{charge} (не в сети)", battery.level);
+        }
         return format!("LanLink · {name} не в сети");
     }
     "LanLink · телефон не сопряжён".to_string()
@@ -306,4 +350,58 @@ const fn build_icon_rgba() -> [u8; (ICON_SIZE * ICON_SIZE * 4) as usize] {
 
 fn make_icon() -> Result<Icon, String> {
     Icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(battery: BatteryState, phone_online: Option<&str>) -> UiSnapshot {
+        UiSnapshot {
+            paired_name: Some("realme 12".to_string()),
+            phone_online: phone_online.map(str::to_string),
+            pairing_code: None,
+            pairing_remaining_secs: None,
+            monitors: Vec::new(),
+            selected_monitor_id: None,
+            battery: Some(battery),
+            pending_kind: None,
+            stream: Phase::Idle,
+            stream_id: None,
+        }
+    }
+
+    #[test]
+    fn live_battery_is_shown_in_menu_and_tooltip() {
+        let snapshot = snapshot(
+            BatteryState {
+                level: 84,
+                charging: true,
+                online: true,
+            },
+            Some("realme 12"),
+        );
+        let tooltip = build_tooltip(&snapshot);
+        assert!(tooltip.contains("realme 12: 84%"));
+        assert!(tooltip.contains('⚡'));
+        assert!(battery_label(snapshot.battery.as_ref().unwrap()).contains("84%"));
+    }
+
+    #[test]
+    fn disconnected_battery_stays_as_cached_offline_value() {
+        let snapshot = snapshot(
+            BatteryState {
+                level: 84,
+                charging: false,
+                online: false,
+            },
+            None,
+        );
+        let tooltip = build_tooltip(&snapshot);
+        assert!(tooltip.contains("realme 12: 84%"));
+        assert!(tooltip.contains("(не в сети)"));
+        let label = battery_label(snapshot.battery.as_ref().unwrap());
+        assert!(label.contains("84%"));
+        assert!(label.contains("не в сети"));
+    }
 }

@@ -36,7 +36,7 @@ fn accept_loop(listener: TcpListener, hub: Arc<Hub>) {
                 let _ = thread::Builder::new()
                     .name("lanlink-phone".to_string())
                     .spawn(move || {
-                        if let Err(error) = handle_connection(stream, &hub) {
+                        if let Err(error) = handle_connection(stream, hub) {
                             crate::logging::error(&format!("phone connection failed: {error}"));
                         }
                     });
@@ -49,7 +49,7 @@ fn accept_loop(listener: TcpListener, hub: Arc<Hub>) {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, hub: &Hub) -> io::Result<()> {
+fn handle_connection(mut stream: TcpStream, hub: Arc<Hub>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
@@ -62,7 +62,7 @@ fn handle_connection(mut stream: TcpStream, hub: &Hub) -> io::Result<()> {
         "server_nonce": server_nonce,
         "proto": protocol::PROTO_VERSION,
         "pairing_open": hub.pairing_is_open(),
-        "caps": ["handoff", "monitors"]
+        "caps": ["handoff", "monitors", "stream", "input"]
     });
     protocol::write_json_frame(&mut stream, &hello)?;
 
@@ -97,11 +97,11 @@ fn handle_connection(mut stream: TcpStream, hub: &Hub) -> io::Result<()> {
 
     match message.get("t").and_then(Value::as_str).unwrap_or_default() {
         "pair_request" => {
-            handle_pair_request(&mut stream, hub, &message, &server_nonce)?;
+            handle_pair_request(&mut stream, &hub, &message, &server_nonce)?;
             Ok(())
         }
         "auth" => {
-            let auth = match authenticate(hub, &message, &server_nonce) {
+            let auth = match authenticate(&hub, &message, &server_nonce) {
                 Ok(auth) => auth,
                 Err(_) => {
                     thread::sleep(Duration::from_millis(250));
@@ -125,7 +125,7 @@ fn handle_connection(mut stream: TcpStream, hub: &Hub) -> io::Result<()> {
             });
             protocol::write_json_frame(&mut stream, &auth_ok)?;
             crate::logging::info(&format!("phone authenticated on {}", auth.pc_name));
-            run_authenticated(stream, hub, auth)
+            run_authenticated(stream, &hub, auth)
         }
         _ => {
             send_direct_error(
@@ -221,7 +221,7 @@ fn handle_pair_request(
     Ok(())
 }
 
-fn run_authenticated(mut stream: TcpStream, hub: &Hub, auth: AuthSuccess) -> io::Result<()> {
+fn run_authenticated(mut stream: TcpStream, hub: &Arc<Hub>, auth: AuthSuccess) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(80)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
@@ -241,6 +241,7 @@ fn run_authenticated(mut stream: TcpStream, hub: &Hub, auth: AuthSuccess) -> io:
         .map_err(io::Error::other)?;
 
     let conn_id = protocol::random_id();
+    let phone_ip = stream.peer_addr().map_err(io::Error::other)?.ip();
     let shutdown_socket = stream.try_clone()?;
     hub.attach_phone(PhoneConn::new(
         conn_id.clone(),
@@ -253,6 +254,7 @@ fn run_authenticated(mut stream: TcpStream, hub: &Hub, auth: AuthSuccess) -> io:
     let (stop_tx, stop_rx) = bounded::<()>(1);
     let heartbeat_tx = tx.clone();
     let heartbeat_last_rx = Arc::clone(&last_rx);
+    let heartbeat_hub = Arc::clone(hub);
     let heartbeat_socket = stream.try_clone()?;
     let heartbeat = thread::Builder::new()
         .name("lanlink-phone-heartbeat".to_string())
@@ -277,6 +279,7 @@ fn run_authenticated(mut stream: TcpStream, hub: &Hub, auth: AuthSuccess) -> io:
                         let _ = heartbeat_socket.shutdown(Shutdown::Both);
                         break;
                     }
+                    let _ = heartbeat_hub.refresh_battery_companion(false);
                 }
             }
         })
@@ -299,7 +302,7 @@ fn run_authenticated(mut stream: TcpStream, hub: &Hub, auth: AuthSuccess) -> io:
                     );
                     break;
                 }
-                handle_authenticated_message(hub, &tx, &message);
+                handle_authenticated_message(hub, &tx, &message, phone_ip);
             }
             Ok(None) => break,
             Err(FrameError::Io(error))
@@ -336,7 +339,12 @@ fn run_authenticated(mut stream: TcpStream, hub: &Hub, auth: AuthSuccess) -> io:
     Ok(())
 }
 
-fn handle_authenticated_message(hub: &Hub, tx: &Sender<Value>, message: &Value) {
+fn handle_authenticated_message(
+    hub: &Hub,
+    tx: &Sender<Value>,
+    message: &Value,
+    phone_ip: std::net::IpAddr,
+) {
     let message_type = message.get("t").and_then(Value::as_str).unwrap_or_default();
     match message_type {
         "ping" => {
@@ -361,6 +369,23 @@ fn handle_authenticated_message(hub: &Hub, tx: &Sender<Value>, message: &Value) 
                     "phone rejected task"
                 });
             }
+        }
+        "battery_status" => {
+            let Some((level, charging)) = battery_status(message) else {
+                send_error(
+                    tx,
+                    "bad_message",
+                    "Battery level must be 0..100 and charging must be a boolean",
+                    request_id(message),
+                    false,
+                );
+                return;
+            };
+            hub.set_battery(level, charging);
+            crate::logging::info(&format!(
+                "phone battery {level}%{}",
+                if charging { " (charging)" } else { "" }
+            ));
         }
         "list_monitors" => {
             let monitors = hub.monitors();
@@ -400,42 +425,142 @@ fn handle_authenticated_message(hub: &Hub, tx: &Sender<Value>, message: &Value) 
             }
         }
         "request_stream" => {
-            send_error(
-                tx,
-                "internal_error",
-                "Video pipeline is not available in this build",
-                request_id(message),
-                false,
-            );
+            let request_id = request_id(message);
+            let Some(monitor_id) = string_field(message, "monitor_id") else {
+                send_error(
+                    tx,
+                    "bad_message",
+                    "monitor_id is required",
+                    request_id,
+                    false,
+                );
+                return;
+            };
+            let Some(udp_port) = udp_port_field(message) else {
+                send_error(tx, "bad_message", "udp_port is invalid", request_id, false);
+                return;
+            };
+            match hub.request_stream(monitor_id, phone_ip, udp_port, tx.clone()) {
+                Ok(stream_id) => crate::logging::info(&format!(
+                    "phone started stream {stream_id} on {monitor_id}"
+                )),
+                Err(error) => stream_error(tx, error, request_id),
+            }
         }
         "switch_monitor" => {
-            send_error(
-                tx,
-                "stream_not_active",
-                "No active stream",
-                request_id(message),
-                false,
-            );
+            let request_id = request_id(message);
+            let Some(monitor_id) = string_field(message, "monitor_id") else {
+                send_error(
+                    tx,
+                    "bad_message",
+                    "monitor_id is required",
+                    request_id,
+                    false,
+                );
+                return;
+            };
+            match hub.switch_monitor(monitor_id, phone_ip, tx.clone()) {
+                Ok(_) => {}
+                Err(error) => stream_error(tx, error, request_id),
+            }
         }
-        "stream_ready" | "decoder_ready" | "control_mode" => {
-            send_error(
-                tx,
-                "stream_not_active",
-                "No active stream",
-                request_id(message),
-                false,
-            );
+        "stream_ready" => {
+            let request_id = request_id(message);
+            let task_id = string_field(message, "task_id");
+            let Some(udp_port) = udp_port_field(message) else {
+                send_error(tx, "bad_message", "udp_port is invalid", request_id, false);
+                return;
+            };
+            match hub.stream_ready(task_id, phone_ip, udp_port, tx.clone()) {
+                Ok(_) => {}
+                Err(error) => stream_error(tx, error, request_id),
+            }
+        }
+        "decoder_ready" => {
+            let Some(stream_id) = u32_field(message, "stream_id") else {
+                send_error(
+                    tx,
+                    "bad_message",
+                    "stream_id is required",
+                    request_id(message),
+                    false,
+                );
+                return;
+            };
+            if hub.decoder_ready(stream_id).is_err() {
+                send_error(
+                    tx,
+                    "stream_not_active",
+                    "No active stream with this id",
+                    request_id(message),
+                    false,
+                );
+            }
+        }
+        "control_mode" => {
+            let Some(enabled) = message.get("enabled").and_then(Value::as_bool) else {
+                send_error(
+                    tx,
+                    "bad_message",
+                    "enabled must be a boolean",
+                    request_id(message),
+                    false,
+                );
+                return;
+            };
+            if !hub.set_control_mode(enabled) {
+                send_error(
+                    tx,
+                    "stream_not_active",
+                    "No active stream",
+                    request_id(message),
+                    false,
+                );
+            } else {
+                crate::logging::info(&format!(
+                    "phone {} control mode",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+            }
         }
         "stream_stop" => {
             let reason = message
                 .get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if !reason.is_empty() {
-                crate::logging::info(&format!("phone stopped viewer: {reason}"));
+            crate::logging::info(&format!("phone stopped viewer: {reason}"));
+            if hub.phone_viewer_closed() {
+                crate::logging::info("stream stopped because the viewer closed");
             }
         }
-        "pli" | "video_started" | "input" => {}
+        "pli" => {
+            if let Some(stream_id) = u32_field(message, "stream_id") {
+                if hub.request_keyframe(stream_id).is_ok() {
+                    crate::logging::info(&format!(
+                        "phone requested keyframe for stream {stream_id}"
+                    ));
+                }
+            }
+        }
+        "video_started" => {
+            if let Some(stream_id) = u32_field(message, "stream_id") {
+                hub.video_started(stream_id);
+                crate::logging::info(&format!(
+                    "phone displayed the first frame of stream {stream_id}"
+                ));
+            }
+        }
+        "input" => {
+            if matches!(
+                message.get("kind").and_then(Value::as_str),
+                Some("button" | "wheel")
+            ) {
+                crate::logging::info(&format!("input command: {message}"));
+            }
+            if let Err(error) = hub.apply_input(message) {
+                crate::logging::info(&format!("input ignored: {error}"));
+            }
+        }
         "error" => {
             if let Some(code) = message.get("code").and_then(Value::as_str) {
                 crate::logging::error(&format!("phone reported error: {code}"));
@@ -465,6 +590,33 @@ fn send_error(
     ));
 }
 
+fn stream_error(tx: &Sender<Value>, error: crate::stream::StartError, request_id: Option<&str>) {
+    use crate::stream::StartError;
+    let (code, message) = match error {
+        StartError::Busy => ("stream_busy", "Another stream is already active"),
+        StartError::NotActive => ("stream_not_active", "No active stream"),
+        StartError::UnknownMonitor => ("unknown_monitor", "Monitor is not available"),
+        StartError::InvalidTask => ("bad_message", "stream_ready task_id does not match"),
+        StartError::InvalidPort => ("bad_message", "udp_port is invalid"),
+    };
+    send_error(tx, code, message, request_id, false);
+}
+
+fn udp_port_field(value: &Value) -> Option<u16> {
+    value
+        .get("udp_port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+}
+
+fn u32_field(value: &Value, name: &str) -> Option<u32> {
+    value
+        .get(name)
+        .and_then(Value::as_u64)
+        .and_then(|number| u32::try_from(number).ok())
+}
+
 fn send_direct_error(
     stream: &mut TcpStream,
     code: &str,
@@ -474,6 +626,15 @@ fn send_direct_error(
 ) {
     let value = protocol::error_message(code, message, request_id, retryable);
     let _ = protocol::write_json_frame(stream, &value);
+}
+
+fn battery_status(value: &Value) -> Option<(u8, bool)> {
+    let level = value.get("level")?.as_u64()?;
+    let charging = value.get("charging")?.as_bool()?;
+    if level > 100 {
+        return None;
+    }
+    Some((level as u8, charging))
 }
 
 fn request_id(value: &Value) -> Option<&str> {
@@ -531,6 +692,7 @@ mod tests {
             extension_token: protocol::random_token(),
             extension_id: None,
             selected_monitor_id: None,
+            export_battery_companion: false,
         };
         let hub = Arc::new(Hub::new(config, dir.clone()));
         let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -601,6 +763,22 @@ mod tests {
 
         protocol::write_json_frame(
             &mut stream,
+            &json!({"v": 1, "t": "battery_status", "level": 54, "charging": true}),
+        )
+        .unwrap();
+        for _ in 0..50 {
+            if hub.snapshot().battery.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let battery = hub.snapshot().battery.expect("battery state");
+        assert_eq!(battery.level, 54);
+        assert!(battery.charging);
+        assert!(battery.online);
+
+        protocol::write_json_frame(
+            &mut stream,
             &json!({"v": 1, "t": "list_monitors", "request_id": "m1"}),
         )
         .unwrap();
@@ -635,5 +813,30 @@ mod tests {
 
         drop(stream);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validates_battery_status_fields() {
+        assert_eq!(
+            battery_status(&json!({"level": 0, "charging": false})),
+            Some((0, false))
+        );
+        assert_eq!(
+            battery_status(&json!({"level": 100, "charging": true})),
+            Some((100, true))
+        );
+        assert_eq!(
+            battery_status(&json!({"level": 101, "charging": true})),
+            None
+        );
+        assert_eq!(
+            battery_status(&json!({"level": -1, "charging": true})),
+            None
+        );
+        assert_eq!(battery_status(&json!({"level": 50})), None);
+        assert_eq!(
+            battery_status(&json!({"level": "50", "charging": true})),
+            None
+        );
     }
 }

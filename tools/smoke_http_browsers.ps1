@@ -190,6 +190,26 @@ try {
   Assert-Value $pageHandoff.Headers["Access-Control-Allow-Origin"] $pageOrigin "Page-origin handoff ACAO"
   Write-Host "Gecko page-origin handoff with token: exact CORS OK"
 
+  $pagePreflight = Send-Http -Method "OPTIONS" -Path "/v1/handoff/to-phone" -Headers @{
+    "Origin" = $pageOrigin
+    "Access-Control-Request-Method" = "POST"
+    "Access-Control-Request-Headers" = "content-type,authorization,x-lanlink-extension-id"
+  }
+  Assert-Value $pagePreflight.Status 204 "Page-origin preflight status"
+  Assert-Value $pagePreflight.Headers["Access-Control-Allow-Origin"] $pageOrigin "Page-origin preflight ACAO"
+  Assert-Value $pagePreflight.Headers["Access-Control-Allow-Private-Network"] "true" "Page-origin preflight PNA"
+  Assert-Value $pagePreflight.Headers["Vary"] "Origin" "Page-origin preflight Vary"
+  Write-Host "Page-origin preflight without extension-id value: exact CORS OK"
+
+  $pagePreflightNoAuth = Send-Http -Method "OPTIONS" -Path "/v1/handoff/to-phone" -Headers @{
+    "Origin" = $pageOrigin
+    "Access-Control-Request-Method" = "POST"
+    "Access-Control-Request-Headers" = "content-type"
+  }
+  Assert-Value $pagePreflightNoAuth.Status 204 "Weak page preflight status"
+  Assert-Value $pagePreflightNoAuth.Headers["Access-Control-Allow-Origin"] $null "Weak page preflight ACAO"
+  Write-Host "Page-origin preflight without Authorization: no CORS OK"
+
   $pageRegister = Send-Http -Method "POST" -Path "/v1/extension/register" -Headers @{
     "Origin" = $pageOrigin
     "X-LanLink-Extension-Id" = $zenId

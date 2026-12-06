@@ -141,11 +141,7 @@ pub fn actual_origin_allowed(origin: &str, extension_id: Option<&str>, token_val
 /// Preflight cannot carry values of custom headers or `Authorization`.
 /// Gecko preflight is therefore matched by a strict `moz-extension://<uuid>`
 /// origin; the actual request still must carry the Gecko extension ID header.
-pub fn preflight_origin_allowed(
-    origin: &str,
-    extension_id: Option<&str>,
-    requested_headers: Option<&str>,
-) -> bool {
+pub fn preflight_origin_allowed(origin: &str, requested_headers: Option<&str>) -> bool {
     if is_chrome_extension_origin(origin) {
         return true;
     }
@@ -153,6 +149,9 @@ pub fn preflight_origin_allowed(
         return true;
     }
     if is_page_origin(origin) {
+        // Preflight не передаёт значения кастомных заголовков, поэтому
+        // X-LanLink-Extension-Id здесь проверять нельзя. Фактический запрос
+        // всё равно обязан принести Gecko ID и валидный Bearer-токен.
         let headers = requested_headers.unwrap_or_default();
         let asks_for_extension_id = headers
             .split(',')
@@ -160,7 +159,7 @@ pub fn preflight_origin_allowed(
         let asks_for_auth = headers
             .split(',')
             .any(|header| header.trim().eq_ignore_ascii_case("authorization"));
-        return extension_id == Some(GECKO_EXTENSION_ID) && asks_for_extension_id && asks_for_auth;
+        return asks_for_extension_id && asks_for_auth;
     }
     false
 }
@@ -207,7 +206,6 @@ mod tests {
         ));
         assert!(preflight_origin_allowed(
             "chrome-extension://lkkinnknbimnkdlimlglkpclhlpbmdfi",
-            None,
             None
         ));
     }
@@ -221,13 +219,8 @@ mod tests {
             Some(GECKO_EXTENSION_ID),
             false
         ));
-        assert!(preflight_origin_allowed(
-            origin,
-            Some(GECKO_EXTENSION_ID),
-            None
-        ));
         // Preflight has no custom header values; a valid Gecko origin is enough.
-        assert!(preflight_origin_allowed(origin, None, None));
+        assert!(preflight_origin_allowed(origin, None));
         assert!(!actual_origin_allowed(
             origin,
             Some(CHROME_EXTENSION_ID),
@@ -260,14 +253,14 @@ mod tests {
             Some(CHROME_EXTENSION_ID),
             true
         ));
+        // Значение X-LanLink-Extension-Id в preflight недоступно; достаточно,
+        // чтобы браузер запросил и Authorization, и сам заголовок.
         assert!(preflight_origin_allowed(
             origin,
-            Some(GECKO_EXTENSION_ID),
             Some("content-type, authorization, x-lanlink-extension-id")
         ));
         assert!(!preflight_origin_allowed(
             origin,
-            Some(GECKO_EXTENSION_ID),
             Some("content-type, authorization")
         ));
     }

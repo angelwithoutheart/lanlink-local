@@ -1,9 +1,14 @@
 use crate::protocol::{random_id, random_token};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairedPhone {
@@ -29,10 +34,17 @@ pub struct Config {
     pub extension_id: Option<String>,
     #[serde(default)]
     pub selected_monitor_id: Option<String>,
+    /// Publish the phone battery to the StartMenuCompanion card read by BatteryHub.
+    #[serde(default = "export_battery_companion_default")]
+    pub export_battery_companion: bool,
 }
 
 fn config_version() -> u32 {
     1
+}
+
+fn export_battery_companion_default() -> bool {
+    true
 }
 
 impl Config {
@@ -49,6 +61,7 @@ impl Config {
             extension_token: random_token(),
             extension_id: None,
             selected_monitor_id: None,
+            export_battery_companion: true,
         }
     }
 
@@ -117,11 +130,28 @@ pub fn save(dir: &Path, config: &Config) -> io::Result<()> {
     let tmp = dir.join("config.json.tmp");
     let data = serde_json::to_vec_pretty(config)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    fs::write(&tmp, data)?;
-    if path.exists() {
-        fs::remove_file(&path)?;
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
     }
-    fs::rename(tmp, path)
+
+    // Не удаляем config.json перед заменой: MoveFileExW атомарно заменяет
+    // существующий файл. При сбое старый конфиг остаётся целым.
+    let source = wide_path(&tmp);
+    let destination = wide_path(&path);
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(destination.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|error| io::Error::other(format!("MoveFileExW failed: {error}")))
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
 fn unix_seconds() -> u64 {
@@ -145,10 +175,40 @@ mod tests {
             extension_token: String::new(),
             extension_id: None,
             selected_monitor_id: None,
+            export_battery_companion: true,
         };
         assert!(config.normalize());
         assert_eq!(config.version, 1);
         assert!(!config.pc_id.is_empty());
         assert!(!config.extension_token.is_empty());
+    }
+
+    #[test]
+    fn battery_export_defaults_to_enabled_for_old_configs() {
+        let config: Config = serde_json::from_str(
+            r#"{"version":1,"pc_id":"pc","pc_name":"PC","paired":null,
+                "extension_token":"token","extension_id":null,"selected_monitor_id":null}"#,
+        )
+        .unwrap();
+        assert!(config.export_battery_companion);
+    }
+
+    #[test]
+    fn save_atomically_replaces_existing_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "lanlink-config-test-{}-{}",
+            std::process::id(),
+            unix_seconds()
+        ));
+        let mut config = Config::fresh();
+        save(&dir, &config).unwrap();
+        config.pc_name = "Updated PC".to_string();
+        save(&dir, &config).unwrap();
+
+        let bytes = fs::read(config_path(&dir)).unwrap();
+        let loaded: Config = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.pc_name, "Updated PC");
+        assert!(!dir.join("config.json.tmp").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }

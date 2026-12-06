@@ -27,6 +27,14 @@ class Prefs(context: Context) {
         get() = sp.getString("token", null)
         set(value) = sp.edit().putString("token", value).apply()
 
+    /**
+     * Фоновый сервис — только осознанный opt-in. По умолчанию выключен,
+     * чтобы в фоне не было резидентного процесса.
+     */
+    var backgroundEnabled: Boolean
+        get() = sp.getBoolean("background_enabled", false)
+        set(value) = sp.edit().putBoolean("background_enabled", value).apply()
+
     val isPaired: Boolean
         get() = !pcId.isNullOrEmpty() && !token.isNullOrEmpty()
 

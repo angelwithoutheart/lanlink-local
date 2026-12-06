@@ -48,11 +48,7 @@ fn handle(request: Request, hub: &Hub) {
 
     if method == Method::Options {
         let requested_headers = header_value(&request, "access-control-request-headers");
-        let cors_origin = preflight_cors_origin(
-            origin.as_deref(),
-            extension_id.as_deref(),
-            requested_headers.as_deref(),
-        );
+        let cors_origin = preflight_cors_origin(origin.as_deref(), requested_headers.as_deref());
         respond_preflight(request, cors_origin.as_deref());
         return;
     }
@@ -116,15 +112,9 @@ fn actual_cors_origin(
         .map(ToString::to_string)
 }
 
-fn preflight_cors_origin(
-    origin: Option<&str>,
-    extension_id: Option<&str>,
-    requested_headers: Option<&str>,
-) -> Option<String> {
+fn preflight_cors_origin(origin: Option<&str>, requested_headers: Option<&str>) -> Option<String> {
     origin
-        .filter(|value| {
-            browser_ext::preflight_origin_allowed(value, extension_id, requested_headers)
-        })
+        .filter(|value| browser_ext::preflight_origin_allowed(value, requested_headers))
         .map(ToString::to_string)
 }
 
@@ -449,7 +439,7 @@ mod tests {
             Some(CHROME_ORIGIN.to_string())
         );
         assert_eq!(
-            preflight_cors_origin(Some(CHROME_ORIGIN), None, None),
+            preflight_cors_origin(Some(CHROME_ORIGIN), None),
             Some(CHROME_ORIGIN.to_string())
         );
         assert_eq!(
@@ -473,15 +463,7 @@ mod tests {
             Some(ZEN_ORIGIN.to_string())
         );
         assert_eq!(
-            preflight_cors_origin(
-                Some(ZEN_ORIGIN),
-                Some(browser_ext::GECKO_EXTENSION_ID),
-                None
-            ),
-            Some(ZEN_ORIGIN.to_string())
-        );
-        assert_eq!(
-            preflight_cors_origin(Some(ZEN_ORIGIN), None, None),
+            preflight_cors_origin(Some(ZEN_ORIGIN), None),
             Some(ZEN_ORIGIN.to_string())
         );
         assert_eq!(
@@ -516,17 +498,12 @@ mod tests {
         assert_eq!(
             preflight_cors_origin(
                 Some(page),
-                Some(browser_ext::GECKO_EXTENSION_ID),
                 Some("content-type, authorization, x-lanlink-extension-id")
             ),
             Some(page.to_string())
         );
         assert_eq!(
-            preflight_cors_origin(
-                Some(page),
-                Some(browser_ext::GECKO_EXTENSION_ID),
-                Some("content-type, authorization")
-            ),
+            preflight_cors_origin(Some(page), Some("content-type, authorization")),
             None
         );
     }
